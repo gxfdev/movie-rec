@@ -9,13 +9,13 @@
 # 用法：
 #   bash scripts/fetch_data.sh                      # 默认豆瓣，无需 Key
 #   bash scripts/fetch_data.sh 2026-11-28 movielens # 指定日期 + 数据源
-#   bash scripts/fetch_data.sh "" douban 500        # 采集 500 部
+#   bash scripts/fetch_data.sh "" douban 500        # 只采 500 部（默认 2000）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DT="${1:-$(date +%F)}"
 SOURCE="${2:-${DATA_SOURCE:-douban}}"
-LIMIT="${3:-${DOUBAN_LIMIT:-60}}"
+LIMIT="${3:-${DOUBAN_LIMIT:-2000}}"
 
 if [ -f .env ]; then set -a; source .env; set +a; fi
 

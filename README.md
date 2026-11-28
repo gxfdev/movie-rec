@@ -792,6 +792,7 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 | 只重跑某阶段 | `bash scripts/rerun.sh etl 2026-11-28` | 阶段：`fetch / etl / rec / ads / cache` |
 | 补长简介 | `docker compose run --rm --entrypoint python crawler -m datasource.backfill_intro --dt 2026-11-28` | 海报在榜单卡片里就有（见下），这个任务只补长简介；移动端 HTML 一个窗口约 240 页，超出会 403 |
 | 外部 cron 托管 | `bash scripts/pipeline_daily.sh` | 挂分区 → ETL → 推荐 → 预热，日志写 `logs/pipeline_<dt>.log` |
+| **旧版本升级** | `bash scripts/upgrade.sh` | 重建镜像 → 补建榜单表 → 重采榜单（补全海报）→ ETL → 推荐 → 重启，全流程幂等 |
 
 `.env` 里切换数据源。**全部由代码直接抓取，没有一个需要你去申请账号**：
 
