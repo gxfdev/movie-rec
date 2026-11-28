@@ -47,6 +47,13 @@
     return n + ' 人评价';
   }
 
+  function compactCount(value) {
+    var n = Number(value || 0);
+    if (n >= 1e8) return (n / 1e8).toFixed(1) + ' 亿';
+    if (n >= 1e4) return (n / 1e4).toFixed(1) + ' 万';
+    return n.toLocaleString();
+  }
+
   function metaLine(movie) {
     var parts = [];
     if (movie.year) parts.push(movie.year);
@@ -774,7 +781,7 @@
     var node = document.querySelector('[data-stats]');
     if (!node) return;
     var parts = ['片库 ' + Number(data.movies || 0).toLocaleString() + ' 部',
-      Number(data.ratings || 0).toLocaleString() + ' 条评分'];
+      '豆瓣评价 ' + compactCount(data.douban_ratings) + ' 条'];
     if (data.updated_at) parts.push('更新于 ' + String(data.updated_at).slice(0, 16));
     node.textContent = parts.join(' · ');
   }).catch(function () { /* 统计失败不影响页面 */ });

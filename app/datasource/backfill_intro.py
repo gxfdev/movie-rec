@@ -46,6 +46,12 @@ MOBILE = "https://m.douban.com/movie/subject/{subject_id}/"
 # 固定图床：同一 photo id 在 img2/img3/img9 上都可取，这里固定 img3
 POSTER = "https://img3.doubanio.com/view/photo/m_ratio_poster/public/{photo_id}"
 MIN_INTRO = 40          # 短于这个长度就认为只有一句话评语
+# 移动端网页也有窗口配额：实测一个窗口约 240 页就返回 403，之后要等几分钟。
+# 命中 403 不能当成"这部片没数据"，要停一会儿再继续，否则整轮全废。
+BLOCK_STATUS = {403, 418, 429}
+COOLDOWN_SECONDS = 300
+COOLDOWN_MAX = 600      # 单次最长等待，避免越滚越久
+MAX_COOLDOWNS = 30      # 放宽次数：一次跑不完就慢慢磨，反正它会自己醒过来
 OG_RE = re.compile(r'<meta\s+property="og:image"\s+content="(.*?)"', re.S)
 DESC_RE = re.compile(r'<meta\s+name="description"\s+content="(.*?)"', re.S)
 PHOTO_RE = re.compile(r"/public/(p\d+\.jpe?g)")
@@ -80,6 +86,23 @@ def _clean_intro(description: str, title: str) -> str:
         if text.startswith(prefix):
             text = text[len(prefix) :].lstrip("0123456789. ")
     return text.strip()
+
+
+def _dump(rows: list[dict[str, Any]], dt: str, upload: bool, tag: str = "") -> Path:
+    """把补好的行写成新 TSV 并上传，供 ETL 按 crawl_time 覆盖旧行。"""
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = Path(raw_dir()) / f"dt={dt}" / f"movie_{run_id}{tag}.tsv"
+    count = write_tsv(path, rows, MOVIE_FIELDS)
+    logger.info("落盘 %s 行 -> %s", count, path)
+    if upload:
+        try:
+            client = WebHDFS()
+            remote_dir = f"/warehouse/ods/movie/dt={dt}"
+            client.ensure_dir(remote_dir)
+            client.upload(path, f"{remote_dir}/{path.name}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("上传 HDFS 失败：%s", exc)
+    return path
 
 
 def _needs_work(row: dict[str, Any]) -> bool:
@@ -138,14 +161,25 @@ def main(argv: list[str] | None = None) -> int:
 
     updated: list[dict[str, Any]] = []
     got_intro = got_cover = failed = 0
+    cooldowns = 0
     for index, row in enumerate(todo, start=1):
         try:
             intro, cover = _fetch(session, row["subject_id"], row)
         except Exception as exc:  # noqa: BLE001
             failed += 1
+            blocked = any(str(code) in str(exc) for code in BLOCK_STATUS)
+            if blocked:
+                cooldowns += 1
+                if cooldowns > MAX_COOLDOWNS:
+                    logger.error("连续 %s 轮都被拦，先停下，下次再补", cooldowns - 1)
+                    break
+                wait = min(COOLDOWN_MAX, COOLDOWN_SECONDS * cooldowns)
+                logger.warning("被限流（%s），等待 %ss 后继续（%s/%s）", exc, wait, cooldowns, MAX_COOLDOWNS)
+                time.sleep(wait)
+                continue
             logger.warning("补全 %s 失败：%s", row["subject_id"], exc)
-            if failed >= 25 and not updated:
-                logger.error("连续失败 %s 次，停止（大概率被限流了）", failed)
+            if failed >= 30 and not updated:
+                logger.error("连续失败 %s 次，停止", failed)
                 break
         else:
             filled = dict(row)
@@ -161,31 +195,20 @@ def main(argv: list[str] | None = None) -> int:
             if changed:
                 filled["crawl_time"] = now_text()
                 updated.append(filled)
+                if len(updated) >= 100:
+                    # 一轮要跑半小时以上，分批落盘，被拦在半路也不丢已补的部分
+                    _dump(updated, args.dt, not args.no_upload, f"_p{index}")
+                    updated = []
         if index % 50 == 0:
             logger.info(
                 "进度 %s/%s（简介 %s 部、海报 %s 部）", index, len(todo), got_intro, got_cover
             )
         time.sleep(args.min_interval + random.random())
 
-    if not updated:
-        logger.warning("没有补到任何数据")
-        return 1
-
-    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = Path(raw_dir()) / f"dt={args.dt}" / f"movie_{run_id}.tsv"
-    count = write_tsv(path, updated, MOVIE_FIELDS)
-    logger.info("落盘 %s 行 -> %s（简介 %s、海报 %s）", count, path, got_intro, got_cover)
-
-    if not args.no_upload:
-        try:
-            client = WebHDFS()
-            remote_dir = f"/warehouse/ods/movie/dt={args.dt}"
-            client.ensure_dir(remote_dir)
-            client.upload(path, f"{remote_dir}/{path.name}")
-            logger.info("已上传 HDFS %s", remote_dir)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("上传 HDFS 失败：%s", exc)
-    return 0
+    if updated:
+        _dump(updated, args.dt, not args.no_upload)
+    logger.info("本轮补全结束：简介 %s 部、海报 %s 部、失败 %s 部", got_intro, got_cover, failed)
+    return 0 if (got_intro or got_cover) else 1
 
 
 if __name__ == "__main__":

@@ -558,17 +558,25 @@ def get_seen_ids(user_id: str) -> set[str]:
 
 
 def get_stats() -> dict[str, Any]:
+    # rating_count 是豆瓣的"多少人评价"，累加会得到三亿这种数字，别拿它当评分条数。
+    # 站内真实评分条数单独从 user_rating 数，豆瓣累计评分数另给一个字段。
     movie = mysql.query_one(
-        "SELECT COUNT(*) AS movies, COALESCE(SUM(rating_count),0) AS ratings, "
+        "SELECT COUNT(*) AS movies, COALESCE(SUM(rating_count),0) AS douban_ratings, "
         "MAX(updated_at) AS updated_at FROM movie_snapshot"
     ) or {}
+    # 站内行为数（收藏 + 评分）比豆瓣评分数小几个量级，单独给一个字段
+    try:
+        behavior_row = mysql.query_one("SELECT COUNT(*) AS ratings FROM app_behavior") or {}
+    except Exception:
+        behavior_row = {}
     users = mysql.query_one("SELECT COUNT(*) AS users FROM app_user") or {}
     tasks = mysql.query_one(
         "SELECT COUNT(*) AS runs FROM task_run WHERE started_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)"
     ) or {}
     return {
         "movies": int(movie.get("movies") or 0),
-        "ratings": int(movie.get("ratings") or 0),
+        "ratings": int(behavior_row.get("ratings") or 0),
+        "douban_ratings": int(movie.get("douban_ratings") or 0),
         "users": int(users.get("users") or 0),
         "task_runs_7d": int(tasks.get("runs") or 0),
         "updated_at": str(movie["updated_at"]) if movie.get("updated_at") else None,
