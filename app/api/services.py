@@ -634,13 +634,24 @@ def get_stats() -> dict[str, Any]:
     tasks = mysql.query_one(
         "SELECT COUNT(*) AS runs FROM task_run WHERE started_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)"
     ) or {}
+    # 页面上的「更新于」要跟着 15 分钟一次的热榜同步走：取快照时间与同步时间的较大者
+    updated_at = str(movie["updated_at"]) if movie.get("updated_at") else None
+    try:
+        sync_row = mysql.query_one(
+            "SELECT MAX(finished_at) AS last_sync FROM sync_log WHERE job='chart_sync'"
+        )
+        last_sync = str(sync_row["last_sync"]) if sync_row and sync_row.get("last_sync") else None
+    except Exception:
+        last_sync = None
+    updated_at = max(filter(None, [updated_at, last_sync])) if (updated_at or last_sync) else None
     return {
         "movies": int(movie.get("movies") or 0),
         "ratings": int(behavior_row.get("ratings") or 0),
         "douban_ratings": int(movie.get("douban_ratings") or 0),
         "users": int(users.get("users") or 0),
         "task_runs_7d": int(tasks.get("runs") or 0),
-        "updated_at": str(movie["updated_at"]) if movie.get("updated_at") else None,
+        "updated_at": updated_at,
+        "last_sync": last_sync,
     }
 
 

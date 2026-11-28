@@ -5,7 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fa5-]{3,32}$")
+# 允许中英文、数字、下划线、短横线、点号（gxf.123 这类常见用户名不该被 400 拒掉）
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.\u4e00-\u9fa5-]{3,32}$")
 
 
 class RegisterIn(BaseModel):

@@ -128,3 +128,14 @@ CREATE TABLE IF NOT EXISTS movie_chart (
   PRIMARY KEY (chart_key, subject_id),
   KEY idx_key_rank (chart_key, rank_no)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 热榜高频同步登记（/stats 的「更新于」读这里的最新完成时间）
+CREATE TABLE IF NOT EXISTS sync_log (
+  id          BIGINT      NOT NULL AUTO_INCREMENT,
+  job         VARCHAR(48) NOT NULL,
+  dt          DATE        NOT NULL,
+  finished_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  detail      VARCHAR(255) NOT NULL DEFAULT '',
+  PRIMARY KEY (id),
+  KEY idx_job_time (job, finished_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

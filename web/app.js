@@ -54,6 +54,56 @@
     return n.toLocaleString();
   }
 
+  /* 「更新于」的相对时间：MySQL 的 datetime 没有时区后缀，按本地时间解析 */
+  function relTime(text) {
+    if (!text) return '';
+    var ts = new Date(String(text).replace(' ', 'T')).getTime();
+    if (!isFinite(ts)) return '';
+    var minutes = Math.floor(Math.max(0, Date.now() - ts) / 60000);
+    if (minutes < 1) return '刚刚同步';
+    if (minutes < 60) return minutes + ' 分钟前同步';
+    var hours = Math.floor(minutes / 60);
+    if (hours < 24) return hours + ' 小时前同步';
+    return Math.floor(hours / 24) + ' 天前同步';
+  }
+
+  function refreshUpdatedLabels() {
+    document.querySelectorAll('[data-updated-time]').forEach(function (node) {
+      var text = relTime(node.getAttribute('data-ts'));
+      if (text) node.textContent = text;
+    });
+  }
+
+  /* ---------------- 首页轮播 ---------------- */
+
+  function carouselHtml(id, title, extra, items) {
+    var cards = items.map(function (movie, index) {
+      return cardHtml(movie, { rank: index + 1 });
+    }).join('');
+    return '<section class="sect">' +
+      '<div class="sect-head"><h2>' + esc(title) +
+      (extra ? '<small>' + esc(extra) + '</small>' : '') + '</h2>' +
+      '<div class="car-nav">' +
+      '<button class="car-btn" data-car-left="' + id + '" aria-label="上一页">‹</button>' +
+      '<button class="car-btn" data-car-right="' + id + '" aria-label="下一页">›</button>' +
+      '</div></div>' +
+      '<div class="carousel" id="' + id + '">' + cards + '</div></section>';
+  }
+
+  function bindCarousels() {
+    function slide(button, direction) {
+      var target = document.getElementById(button.getAttribute(direction === 'left' ? 'data-car-left' : 'data-car-right'));
+      if (!target) return;
+      target.scrollBy({ left: direction === 'left' ? -target.clientWidth * 0.9 : target.clientWidth * 0.9, behavior: 'smooth' });
+    }
+    app.querySelectorAll('[data-car-left]').forEach(function (button) {
+      button.addEventListener('click', function () { slide(button, 'left'); });
+    });
+    app.querySelectorAll('[data-car-right]').forEach(function (button) {
+      button.addEventListener('click', function () { slide(button, 'right'); });
+    });
+  }
+
   function metaLine(movie) {
     var parts = [];
     if (movie.year) parts.push(movie.year);
@@ -272,12 +322,29 @@
       event.preventDefault();
       var form = event.target;
       var button = form.querySelector('button[type=submit]');
+      var username = form.username.value.trim();
+      var password = form.password.value;
+      // 先在本地把规则讲清楚，别让用户撞了 400 才知道哪里不对
+      var problem = '';
+      if (username.length < 3 || username.length > 32) {
+        problem = '用户名长度 3-32 位';
+      } else if (!/^[A-Za-z0-9_.\u4e00-\u9fa5-]+$/.test(username)) {
+        problem = '用户名只能包含中英文、数字、下划线、短横线或点号';
+      } else if (register && password.length < 6) {
+        problem = '密码至少 6 位';
+      } else if (!password) {
+        problem = '请输入密码';
+      }
+      if (problem) {
+        toast(problem, 'error');
+        return;
+      }
       button.disabled = true;
       try {
         var data = await api('/auth/' + (register ? 'register' : 'login'), {
           method: 'POST',
           auth: false,
-          body: { username: form.username.value.trim(), password: form.password.value }
+          body: { username: username, password: password }
         });
         saveAuth(data);
         closeModal();
@@ -371,11 +438,11 @@
 
     var html =
       '<div class="dayline">' +
-      '<span class="dayline-tag">今日更新</span>' +
-      '<p>豆瓣榜单每日同步，片库 <b>' + Number(stats.movies || 0).toLocaleString() + '</b> 部，' +
+      '<span class="dayline-tag">实时更新</span>' +
+      '<p>榜单同步自豆瓣实时热榜，片库 <b>' + Number(stats.movies || 0).toLocaleString() + '</b> 部，' +
       '累计 <b>' + compactCount(stats.douban_ratings) + '</b>人评价</p>' +
       (stats.updated_at
-        ? '<span class="dayline-time">更新于 ' + esc(String(stats.updated_at).slice(5, 16)) + '</span>' : '') +
+        ? '<span class="dayline-time" data-updated-time data-ts="' + esc(String(stats.updated_at)) + '">刚刚同步</span>' : '') +
       '</div>' +
 
       '<section class="hero">' +
@@ -403,6 +470,10 @@
       sideList + '</aside>' +
       '</section>';
 
+    if (ranked.length > 6) {
+      html += carouselHtml('hot-carousel', '热门影片', '豆瓣实时热门 · 左右翻页浏览', ranked.slice(0, 14));
+    }
+
     if (weekly) {
       html += sectionHtml(weekly.chart_name || '一周口碑榜', '豆瓣本周口碑，按名次排列', '/top',
         '<div class="grid">' + weekly.items.map(function (movie) {
@@ -426,6 +497,7 @@
       }).join('') + '</div>');
 
     app.innerHTML = html;
+    bindCarousels();
     loadGenres();
   }
 
@@ -791,14 +863,32 @@
     docsLink.href = location.protocol + '//' + location.hostname + ':8000/docs';
   }
 
-  api('/stats').then(function (data) {
-    var node = document.querySelector('[data-stats]');
-    if (!node) return;
-    var parts = ['片库 ' + Number(data.movies || 0).toLocaleString() + ' 部',
-      '豆瓣评价 ' + compactCount(data.douban_ratings) + ' 条'];
-    if (data.updated_at) parts.push('更新于 ' + String(data.updated_at).slice(0, 16));
-    node.textContent = parts.join(' · ');
-  }).catch(function () { /* 统计失败不影响页面 */ });
+  /* 底部统计 + 「更新于」实时显示：每分钟拉一次 /stats，相对时间每 30 秒自转 */
+  var latestStats = null;
+
+  function paintStats() {
+    if (latestStats) {
+      var node = document.querySelector('[data-stats]');
+      if (node) {
+        var parts = ['片库 ' + Number(latestStats.movies || 0).toLocaleString() + ' 部',
+          '豆瓣评价 ' + compactCount(latestStats.douban_ratings) + ' 条'];
+        if (latestStats.updated_at) parts.push(relTime(latestStats.updated_at));
+        node.textContent = parts.join(' · ');
+      }
+    }
+    refreshUpdatedLabels();
+  }
+
+  function pollStats() {
+    api('/stats').then(function (data) {
+      latestStats = data;
+      paintStats();
+    }).catch(function () { /* 统计失败不影响页面 */ });
+  }
+
+  pollStats();
+  setInterval(paintStats, 30000);
+  setInterval(pollStats, 60000);
 
   render();
 })();

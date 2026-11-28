@@ -560,6 +560,36 @@ img { display: block; }
 .row-scroll::-webkit-scrollbar { height: 6px; }
 .row-scroll::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 3px; }
 
+/* ---------------- 首页轮播 ---------------- */
+.carousel {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 142px;
+  gap: 18px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+  scrollbar-width: none;
+  scroll-snap-type: x mandatory;
+  scroll-behavior: smooth;
+}
+.carousel::-webkit-scrollbar { display: none; }
+.carousel > * { scroll-snap-align: start; }
+
+.car-nav { display: flex; gap: 8px; margin-left: auto; }
+.car-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+.car-btn:hover { border-color: var(--ink); color: var(--ink); }
+
 /* ---------------- 类型 ---------------- */
 .chips { display: flex; flex-wrap: wrap; gap: 10px; }
 
@@ -991,6 +1021,7 @@ img { display: block; }
   .hero-actions { flex-wrap: wrap; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 18px 12px; }
   .row-scroll { grid-auto-columns: 104px; gap: 12px; }
+  .carousel { grid-auto-columns: 104px; gap: 12px; }
   .detail-head { grid-template-columns: 120px minmax(0, 1fr); gap: 18px; }
   .detail-poster { width: 120px; }
   .detail-title { font-size: 20px; }

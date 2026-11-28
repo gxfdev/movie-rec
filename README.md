@@ -788,11 +788,29 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 | 方式 | 命令 | 说明 |
 |---|---|---|
 | 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制。豆瓣源每次都把 8 个榜单**整体重采一遍**（约 33 次请求），所以首页名次、评价人数、新上映影片每天都跟着豆瓣走；短评则按「补过的不再补」轮换（进度记在 `data/state/douban_seen.txt`） |
+| **热榜高频同步（推荐）** | `bash scripts/sync_hot.sh` + crontab | 只采榜单卡片（`--detail-limit 0`，约 1 分钟）→ ETL → `rec.chart_sync` 刷新 MySQL 名次/快照并登记同步时间。**首页名次、评分、海报每 15 分钟跟豆瓣走**，页面右下角显示「x 分钟前同步」。见下方 crontab 配置 |
 | 手动全链路 | `bash scripts/fetch_data.sh` | 参数 `<dt> <source> <limit>`，默认豆瓣 |
 | 只重跑某阶段 | `bash scripts/rerun.sh etl 2026-11-28` | 阶段：`fetch / etl / rec / ads / cache` |
 | 补长简介 | `docker compose run --rm --entrypoint python crawler -m datasource.backfill_intro --dt 2026-11-28` | 海报在榜单卡片里就有（见下），这个任务只补长简介；移动端 HTML 一个窗口约 240 页，超出会 403 |
 | 外部 cron 托管 | `bash scripts/pipeline_daily.sh` | 挂分区 → ETL → 推荐 → 预热，日志写 `logs/pipeline_<dt>.log` |
 | **旧版本升级** | `git pull && bash scripts/upgrade.sh` | 已有部署一条命令升级：更新镜像 → 补建榜单表 → 重采榜单（补全海报与名次）→ ETL → 推荐 → 重启，全流程幂等 |
+
+### 11.1 热榜实时化：15 分钟同步一次豆瓣
+
+榜单卡片接口是豆瓣最宽松的一档（33 次请求拿全 8 个榜），单独拎出来做成高频任务，
+不动详情与短评采集。在宿主机加一条 crontab（`crontab -e`）：
+
+```bash
+# 每 15 分钟同步一次豆瓣热榜（flock 防止上一轮还没跑完就叠上来）
+*/15 * * * * flock -n /tmp/mr_hot.lock bash /opt/movie-rec/scripts/sync_hot.sh >/dev/null 2>&1
+```
+
+链路：`sync_hot.sh` 采集卡片 → `etl.run` 刷新 `dim_movie`/`ads.chart_movie` →
+`rec.chart_sync` 写 `movie_chart`、补新片快照、在 `sync_log` 登记完成时间。
+`/api/v1/stats` 的 `updated_at` 取快照时间与同步时间的较大者，前端每分钟轮询一次、
+相对时间每 30 秒自转，页面上始终显示「刚刚同步 / x 分钟前同步」。
+日志按天写在 `logs/sync_hot_<dt>.log`。推荐结果（协同过滤）仍是每日全量任务更新，
+高频任务只负责榜单与影片资料实时性。
 
 `.env` 里切换数据源。**全部由代码直接抓取，没有一个需要你去申请账号**：
 

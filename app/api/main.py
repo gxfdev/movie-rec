@@ -93,10 +93,23 @@ async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     errors = exc.errors()
-    detail = errors[0].get("msg", "参数校验失败") if errors else "参数校验失败"
+    first = errors[0] if errors else {}
+    raw_field = ".".join(str(part) for part in first.get("loc", [])[1:]) or "参数"
+    field = {"username": "用户名", "password": "密码", "subject_id": "影片 ID", "value": "评分"}.get(raw_field, raw_field)
+    raw = str(first.get("msg") or "参数校验失败")
+    # pydantic 的 msg 带机器味（"Value error, xxx" / "String should have at least..."），
+    # 转成人话，别让用户看到 pydantic 的内部措辞
+    if raw.startswith("Value error, "):
+        message = raw[len("Value error, "):]
+    elif "at least" in raw and "characters" in raw:
+        message = f"{field} 长度太短"
+    elif "at most" in raw and "characters" in raw:
+        message = f"{field} 长度超限"
+    else:
+        message = f"{field} 格式不正确"
     return JSONResponse(
         status_code=400,
-        content=envelope(None, 40001, f"参数缺失或格式非法: {detail}"),
+        content=envelope(None, 40001, message),
     )
 
 
