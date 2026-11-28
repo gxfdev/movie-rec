@@ -304,6 +304,13 @@
 
   /* ---------------- 首页 ---------------- */
 
+  /* 豆瓣对未上映的新片会把简介字段写成「暂无简介」，这不是简介 */
+  var EMPTY_INTRO = ['暂无简介', '暂无剧情简介', '暂无', ''];
+
+  function hasIntro(text) {
+    return !!text && EMPTY_INTRO.indexOf(String(text).trim()) === -1;
+  }
+
   async function pageHome() {
     app.innerHTML = '<div style="padding:36px 0">' + skeletonGrid(6) + '</div>';
 
@@ -339,12 +346,18 @@
       }
     }
 
-    var featured = ranked[0];
-    var featuredDetail = await api('/movies/' + encodeURIComponent(featured.subject_id))
-      .catch(function () { return null; });
-    if (featuredDetail) featured = Object.assign({}, featured, featuredDetail);
+    // 榜首优先；新片常常还没采到简介，这时在前三名里找一部有简介的做主推，角标写真实名次
+    var featured = null;
+    for (var i = 0; i < Math.min(3, ranked.length) && !featured; i++) {
+      var candidate = ranked[i];
+      var detail = await api('/movies/' + encodeURIComponent(candidate.subject_id))
+        .catch(function () { return null; });
+      var merged = Object.assign({}, candidate, detail || {});
+      if (hasIntro(merged.intro) || i === ranked.length - 1) featured = merged;
+    }
+    if (!featured) featured = ranked[0];
 
-    var sideList = ranked.slice(1, 9).map(function (movie) {
+    var sideList = ranked.slice(1, 8).map(function (movie) {
       return '<a class="rank-row" href="/movie/' + encodeURIComponent(movie.subject_id) + '" data-link>' +
         '<span class="rank-no">' + (movie.rank || 0) + '</span>' +
         '<span class="rank-thumb">' + imgTag(movie) + '</span>' +
@@ -360,7 +373,7 @@
       '<div class="dayline">' +
       '<span class="dayline-tag">今日更新</span>' +
       '<p>豆瓣榜单每日同步，片库 <b>' + Number(stats.movies || 0).toLocaleString() + '</b> 部，' +
-      '累计 <b>' + compactCount(stats.douban_ratings) + '</b> 人评价</p>' +
+      '累计 <b>' + compactCount(stats.douban_ratings) + '</b>人评价</p>' +
       (stats.updated_at
         ? '<span class="dayline-time">更新于 ' + esc(String(stats.updated_at).slice(5, 16)) + '</span>' : '') +
       '</div>' +
@@ -368,7 +381,7 @@
       '<section class="hero">' +
       '<a class="hero-poster" href="/movie/' + encodeURIComponent(featured.subject_id) + '" data-link>' +
       imgTag(featured, '', false) +
-      '<span class="hero-badge">' + esc(chartName) + ' No.1</span></a>' +
+      '<span class="hero-badge">' + esc(chartName) + ' No.' + (featured.rank || 1) + '</span></a>' +
       '<div class="hero-body">' +
       '<span class="eyebrow">' + esc(chartName) + '</span>' +
       '<h1 class="hero-title">' + esc(featured.title) + '</h1>' +
@@ -381,7 +394,7 @@
       (scoreText(featured.rating)
         ? '<div class="hero-score"><strong>' + scoreText(featured.rating) + '</strong>' +
           '<span>' + esc(countText(featured.rating_count) || '豆瓣评分') + '</span></div>' : '') +
-      '<p class="hero-intro">' + esc((featured.intro || '暂无简介').slice(0, 170)) + '</p>' +
+      (hasIntro(featured.intro) ? '<p class="hero-intro">' + esc(featured.intro.slice(0, 170)) + '</p>' : '') +
       '<div class="hero-actions">' +
       '<a class="btn btn-primary" href="/movie/' + encodeURIComponent(featured.subject_id) + '" data-link>查看详情</a>' +
       '<a class="btn" href="/top" data-link>完整榜单</a>' +
@@ -636,8 +649,9 @@
       '<a class="btn btn-ghost" href="' + esc(movie.detail_url || '#') + '" target="_blank" rel="noopener">豆瓣页面 ↗</a>' +
       '</div></div></div>' +
 
-      '<section class="block"><h2>剧情简介</h2>' +
-      '<p class="prose">' + esc(movie.intro || '暂无简介') + '</p></section>' +
+      (hasIntro(movie.intro)
+        ? '<section class="block"><h2>剧情简介</h2><p class="prose">' + esc(movie.intro) + '</p></section>'
+        : '') +
 
       ((movie.reviews || []).length
         ? '<section class="block"><h2>短评</h2><ul class="reviews">' +

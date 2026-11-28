@@ -19,6 +19,15 @@ MOVIE_FIELDS = (
 )
 
 
+# 豆瓣对未上映的新片会把简介字段直接写成这几个字，不是简介
+_EMPTY_INTRO = {"", "暂无简介", "暂无剧情简介", "暂无"}
+
+
+def clean_intro(value: Any) -> str:
+    text = str(value or "").strip()
+    return "" if text in _EMPTY_INTRO else text
+
+
 def _as_list(value: Any) -> list[str]:
     return to_list(value)
 
@@ -41,7 +50,7 @@ def parse_movie(row: dict[str, Any]) -> dict[str, Any]:
         "rating_count": safe_int(row.get("rating_count"), 0) or 0,
         "cover_url": row.get("cover_url") or "",
         "detail_url": row.get("detail_url") or "",
-        "intro": row.get("intro") or "",
+        "intro": clean_intro(row.get("intro")),
     }
 
 

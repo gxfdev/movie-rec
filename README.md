@@ -787,12 +787,12 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 
 | 方式 | 命令 | 说明 |
 |---|---|---|
-| 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制。豆瓣源会跳过已采影片，**片库逐日累积**（进度记在 `data/state/douban_seen.txt`，删掉即重新开始） |
+| 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制。豆瓣源每次都把 8 个榜单**整体重采一遍**（约 33 次请求），所以首页名次、评价人数、新上映影片每天都跟着豆瓣走；短评则按「补过的不再补」轮换（进度记在 `data/state/douban_seen.txt`） |
 | 手动全链路 | `bash scripts/fetch_data.sh` | 参数 `<dt> <source> <limit>`，默认豆瓣 |
 | 只重跑某阶段 | `bash scripts/rerun.sh etl 2026-11-28` | 阶段：`fetch / etl / rec / ads / cache` |
 | 补长简介 | `docker compose run --rm --entrypoint python crawler -m datasource.backfill_intro --dt 2026-11-28` | 海报在榜单卡片里就有（见下），这个任务只补长简介；移动端 HTML 一个窗口约 240 页，超出会 403 |
 | 外部 cron 托管 | `bash scripts/pipeline_daily.sh` | 挂分区 → ETL → 推荐 → 预热，日志写 `logs/pipeline_<dt>.log` |
-| **旧版本升级** | `bash scripts/upgrade.sh` | 重建镜像 → 补建榜单表 → 重采榜单（补全海报）→ ETL → 推荐 → 重启，全流程幂等 |
+| **旧版本升级** | `git pull && bash scripts/upgrade.sh` | 已有部署一条命令升级：更新镜像 → 补建榜单表 → 重采榜单（补全海报与名次）→ ETL → 推荐 → 重启，全流程幂等 |
 
 `.env` 里切换数据源。**全部由代码直接抓取，没有一个需要你去申请账号**：
 
@@ -863,6 +863,7 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 | `DOUBAN_QPS` | `0.3` | 稳态速率。调高只会更快撞上窗口配额 |
 | `DOUBAN_COOLDOWN_SECONDS` | `180` | 命中 1309 后冷却多久再试 |
 | `DOUBAN_MAX_COOLDOWNS` | `100` | 榜单接口连续冷却多少次后放弃并降级 |
+| `DOUBAN_SKIP_SEEN` | `1` | 第二段（详情 + 短评）是否跳过已补过的影片。榜单卡片不受它影响，始终全量重采 |
 
 **榜单链路（首页热榜的数据来源）**：
 
@@ -873,16 +874,28 @@ rec.train        →  MySQL movie_chart (按 chart_key + subject_id 唯一)
 GET /api/v1/chart?key=movie_real_time_hotest  →  前端首屏
 ```
 
-榜单是**每天增量**采集的，单个分区里只有当天新上榜的片子，所以 `rec.train` 会回看
-最近 45 天的分区、按 `(榜单, 影片)` 取最后一次采集到的名次，再整表覆盖 MySQL。
+榜单**每次都是全量快照**：8 个榜单三十来次请求就能全拿到，没有理由只采新上榜的片子——
+那样第二天首页就只剩几部新片有名次。`rec.train` 回看最近 45 天的分区、按 `(榜单, 影片)`
+取最后一次采集到的名次，再整表覆盖 MySQL，所以某部片掉出榜单后旧名次最多保留 45 天。
 `movie_chart` 为空时 `/chart` 返回空列表，前端自动退回按评价人数的热度榜，不会白屏。
 
-想立刻刷新首页榜单：
+**同一部片在 ODS 里会有多行**（榜单卡片行、详情行、补全任务写的行），ETL 的处理规则是：
+评分、评价人数等以 `crawl_time` 最新的一行为准；简介、海报、片长、语言、IMDb 编号
+在最新一行为空时回退到历史出现过的非空值。否则重采一次榜单就会把后台补好的简介冲掉。
+
+想立刻刷新首页榜单（约 5 分钟，不含短评）：
 
 ```bash
-bash scripts/fetch_data.sh 2026-11-28 douban 2000   # 重采榜单（约 30 秒到 1 分钟）
-bash scripts/rerun.sh etl 2026-11-28
-bash scripts/rerun.sh rec 2026-11-28
+git pull && bash scripts/upgrade.sh     # 重采 → ETL → 推荐 → 重启
+```
+
+长简介和短评是慢任务，受豆瓣配额限制，不影响页面先用，想补的时候单独跑：
+
+```bash
+# 热门片抓短评（协同过滤的原料），200 部约 40 分钟
+docker compose run --rm crawler python -m datasource.sync --source douban --dt $(date +%F) --detail-limit 200
+# 逐部补长简介，移动端 HTML 一个窗口约 240 页，超了会自动退避
+docker compose run --rm --entrypoint python crawler -m datasource.backfill_intro --dt $(date +%F)
 ```
 
 换更大的数据集：`MOVIELENS_URL` 改为 `https://files.grouplens.org/datasets/movielens/ml-25m.zip`（约 250 MB，2500 万条评分），同时把 `MOVIELENS_MIN_RATINGS` 从 20 调到 50~100，否则内存吃不住。

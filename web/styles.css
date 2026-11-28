@@ -249,6 +249,7 @@ img { display: block; }
 .hero {
   display: grid;
   grid-template-columns: 232px minmax(0, 1fr) 280px;
+  align-items: start;
   gap: 36px;
   padding: 34px 0 32px;
   border-bottom: 1px solid var(--line);
@@ -283,6 +284,7 @@ img { display: block; }
 .poster-fallback {
   position: absolute;
   inset: 0;
+  pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -292,6 +294,9 @@ img { display: block; }
   line-height: 1;
   user-select: none;
 }
+
+/* 占位层是绝对定位，会盖住同层的静态 img，所以图片要提一层 */
+.poster-fallback + img { position: relative; z-index: 1; }
 
 .thumb .poster-fallback { font-size: 32px; }
 .hero-poster .poster-fallback { font-size: 54px; }
@@ -388,6 +393,7 @@ img { display: block; }
 .rank-row:nth-child(-n+3) .rank-no { color: var(--accent); font-weight: 700; }
 
 .rank-thumb {
+  position: relative;
   width: 34px;
   height: 48px;
   border-radius: 3px;

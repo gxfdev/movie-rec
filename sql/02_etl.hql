@@ -15,9 +15,12 @@ SELECT
        ELSE split(countries,'\\|') END                             AS countries,
   CASE WHEN genres IS NULL OR trim(genres)='' THEN array()
        ELSE split(genres,'\\|') END                                AS genres,
-  CASE WHEN languages IS NULL OR trim(languages)='' THEN array()
-       ELSE split(languages,'\\|') END                             AS languages,
-  CASE WHEN duration_min > 0 AND duration_min < 1200 THEN duration_min ELSE NULL END AS duration_min,
+  CASE WHEN languages IS NOT NULL AND trim(languages)<>'' THEN split(languages,'\\|')
+       WHEN languages_any IS NOT NULL AND trim(languages_any)<>'' THEN split(languages_any,'\\|')
+       ELSE array() END                                             AS languages,
+  CASE WHEN duration_min > 0 AND duration_min < 1200 THEN duration_min
+       WHEN duration_any > 0 AND duration_any < 1200 THEN duration_any
+       ELSE NULL END                                               AS duration_min,
   CASE WHEN directors IS NULL OR trim(directors)='' THEN array()
        ELSE split(directors,'\\|') END                             AS directors,
   CASE WHEN screenwriters IS NULL OR trim(screenwriters)='' THEN array()
@@ -26,27 +29,45 @@ SELECT
        ELSE split(actors,'\\|') END                                AS actors,
   CASE WHEN aka IS NULL OR trim(aka)='' THEN array()
        ELSE split(aka,'\\|') END                                   AS aka,
-  CASE WHEN imdb_id IS NULL OR trim(imdb_id)='' THEN NULL
-       ELSE trim(imdb_id) END                                      AS imdb_id,
+  COALESCE(NULLIF(trim(x.imdb_id),''), NULLIF(trim(x.imdb_any),'')) AS imdb_id,
   CASE WHEN douban_score >= 0 AND douban_score <= 10 THEN douban_score ELSE NULL END AS douban_score,
   CASE WHEN score_count >= 0 THEN score_count ELSE 0 END           AS score_count,
   CASE WHEN star_dist IS NULL OR trim(star_dist)='' THEN map()
        ELSE str_to_map(star_dist,',',':') END                      AS star_dist,
-  CASE WHEN intro IS NULL OR trim(intro)='' THEN NULL
-       ELSE trim(intro) END                                        AS intro,
-  CASE WHEN cover_url IS NULL OR trim(cover_url)='' THEN NULL
-       ELSE trim(cover_url) END                                    AS cover_url,
+  COALESCE(CASE WHEN trim(x.intro) IN ('', '暂无简介', '暂无剧情简介', '暂无') THEN NULL
+               ELSE trim(x.intro) END,
+            x.intro_any)                                            AS intro,
+  COALESCE(NULLIF(trim(x.cover_url),''), x.cover_any)              AS cover_url,
   CASE WHEN detail_url IS NULL OR trim(detail_url)='' THEN NULL
        ELSE trim(detail_url) END                                   AS detail_url,
   crawl_time,
   '${dt}'                                                          AS etl_date
 FROM (
-  SELECT t.*,
-         row_number() OVER (PARTITION BY subject_id ORDER BY crawl_time DESC) AS rn
-  FROM ods.ods_movie t
-  WHERE subject_id IS NOT NULL AND trim(subject_id) <> ''
+  SELECT l.*, a.intro_any, a.cover_any, a.duration_any, a.languages_any, a.imdb_any
+  FROM (
+    SELECT t.*,
+           row_number() OVER (PARTITION BY subject_id ORDER BY crawl_time DESC) AS rn
+    FROM ods.ods_movie t
+    WHERE subject_id IS NOT NULL AND trim(subject_id) <> ''
+  ) l
+  JOIN (
+    -- 同一部片一天会有多行：榜单卡片行、详情行、补全任务写的行。评分和评价人数以最新一行为准，
+    -- 但简介、海报、片长这些字段卡片行是空的，整行覆盖会把后台补好的数据冲掉，
+    -- 所以空字段回退到历史出现过的任意一个非空值。豆瓣对未上映新片会把简介写成「暂无简介」，
+    -- 这不是简介，按空值处理，否则会盖住别处补到的真实简介。
+    SELECT subject_id,
+           max(CASE WHEN trim(intro) IS NULL OR trim(intro)='' OR trim(intro) IN ('暂无简介','暂无剧情简介','暂无')
+                    THEN NULL ELSE intro END)                                                  AS intro_any,
+           max(CASE WHEN cover_url IS NULL OR trim(cover_url)='' THEN NULL ELSE cover_url END) AS cover_any,
+           max(CASE WHEN duration_min > 0 AND duration_min < 1200 THEN duration_min END)       AS duration_any,
+           max(CASE WHEN languages IS NULL OR trim(languages)='' THEN NULL ELSE languages END) AS languages_any,
+           max(CASE WHEN imdb_id IS NULL OR trim(imdb_id)='' THEN NULL ELSE imdb_id END)      AS imdb_any
+    FROM ods.ods_movie
+    WHERE subject_id IS NOT NULL AND trim(subject_id) <> ''
+    GROUP BY subject_id
+  ) a ON l.subject_id = a.subject_id
 ) x
-WHERE rn = 1;
+WHERE x.rn = 1;
 
 INSERT OVERWRITE TABLE dwd.dim_person
 SELECT
