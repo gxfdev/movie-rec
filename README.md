@@ -1,481 +1,935 @@
-# MovieRec · 基于 Hadoop + Hive 的单机电影推荐系统
+# MovieRec
 
-一套在**一台 Linux 主机**上用 Docker Compose 完整落地的电影推荐系统：
-真实数据接入 → HDFS/Hive 四层数仓 → ItemCF + 内容相似 + 热度融合 → MySQL/Redis 在线服务 → FastAPI → Web。
+**Hadoop + Hive 单机电影推荐系统** — Linux 单主机 / Docker Compose 编排 / 数据全部来自公开真实数据源
 
-> **数据全部来自真实可用的公开数据源**：TMDB 官方 API（实时榜单/元数据）与 GroupLens MovieLens（真实用户评分）。
-> 仓库内不存在任何虚构片单、硬编码样例数据或"生成假数据"的脚本。
-> 所有推荐结果都能追溯到具体的影片 ID、评分记录与数据来源。
+[![CI](https://github.com/gxfdev/movie-rec/actions/workflows/ci.yml/badge.svg)](https://github.com/gxfdev/movie-rec/actions/workflows/ci.yml)
+[![Publish images](https://github.com/gxfdev/movie-rec/actions/workflows/publish.yml/badge.svg)](https://github.com/gxfdev/movie-rec/actions/workflows/publish.yml)
 
-![架构](docs/architecture.svg)
+> 这份 README 只解决两件事：
+>
+> 1. **在一台 Linux 主机上把整套服务跑起来**（两种方式，任选其一）。
+> 2. **部署完之后，怎么连进 Hadoop / Hive 把数据取出来用**（HDFS 目录、HiveServer2 连接参数、库表清单、常用查询）。
+>
+> 不涉及从零安装 Hadoop、Hive、MySQL —— 这些组件全部由现成镜像提供，你只需要装 Docker。
+> 只有一台机器：没有 YARN、没有 Spark、没有 Kerberos，别按集群的思路找这些配置。
 
----
-
-## 1. 数据来源
-
-| 数据源 | 提供什么 | 是否需 Key | 更新方式 | 许可 |
-|---|---|---|---|---|
-| **TMDB API v3** | 片名/原名/上映日期/片长/类型/国家/语言、导演/编剧/演员、IMDb ID、海报、简介、评分与评分人数 | ✅ 免费申请 | 官方 `trending` / `now_playing` / `popular` 榜单，每日同步即"实时更新" | 遵守 [TMDB 使用条款](https://www.themoviedb.org/documentation/api/terms-of-use)，需署名 |
-| **MovieLens**（GroupLens） | 真实用户-影片-评分矩阵（默认 ml-latest-small：610 用户 / 9.7k 影片 / 10 万条评分） | ❌ 无需 | 官方数据包，按需重新下载 | 研究用途，禁止商用/再分发 |
-| **豆瓣页面爬虫**（可选，默认不启用） | 中文片名、豆瓣评分、短评星级 | ❌ | 遵守 `robots.txt`，限速 1 req/3s | 仅在确认目标站点条款允许时使用 |
-
-**为什么必须组合两个源**：协同过滤需要"谁给哪部片打了多少分"的矩阵，站点页面不提供逐用户评分，只能靠 MovieLens；
-而海报、简介、演职员、实时新片只能靠 TMDB。两者通过 `links.csv` 的 `tmdbId` 天然对齐，无需人工映射。
-
-数据流：
-
-```
-TMDB API ─┐                                ┌─→ ads.rec_result ─→ MySQL ─┐
-          ├─→ datasource.sync ─→ ODS TSV ─→ HDFS ─→ Hive ODS ─→ ETL ─→ DWD/DWS ─→ rec.train ─→ Redis ─→ FastAPI ─→ Web
-MovieLens ┘        (WebHDFS)                          │                                     │
-                                                      └──────────── crawler（可选）──────────┘
-```
-
----
-
-## 2. 架构与容器
-
-```
-                       ┌──────────────── 单台 Linux 主机 ────────────────┐
-   浏览器 ──:8080─────► │ web(nginx) ──► api(fastapi) ──┬─► mysql        │
-          ──:8000─────► │                              ├─► redis        │
-                       │                              └─► hive-server  │
-                       │  crawler / etl / recommender ──► HDFS + Hive   │
-                       │  namenode · datanode · metastore · postgres     │
-                       └────────────────────────────────────────────────┘
-```
-
-| 端口 | 服务 | 暴露范围 |
-|---|---|---|
-| `8080` | Web（Nginx + SPA） | 公网 |
-| `8000` | REST API（FastAPI，`/docs` 可交互） | 公网 |
-| 9870 / 9000 / 9864 | HDFS NameNode UI / RPC / DataNode UI | 仅 `127.0.0.1` |
-| 10000 / 10002 / 9083 / 5432 | HiveServer2 / Web UI / Metastore / PostgreSQL | 仅 `127.0.0.1` |
-| 3306 / 6379 | MySQL / Redis | 仅 `127.0.0.1` |
-
-常驻容器 10 个：`namenode`、`datanode`、`hive-metastore-postgresql`、`hive-metastore`、`hive-server`、`mysql`、`redis`、`api`、`crawler`、`web`。
-任务容器 2 个（`profiles: ["jobs"]`，默认不启动）：`etl`、`recommender`。
-
----
-
-## 3. 目录结构
-
-```
-movie-rec/
-├── docker-compose.yml              # 全部编排（本地 build 与 GHCR 镜像共用）
-├── .env.example                    # 本地构建部署变量模板
-├── .env.ghcr.example               # GHCR 镜像一键部署变量模板
-├── Makefile                        # make init / build / up / data / health
-├── FILE-MANIFEST.md                # 交付清单：逐文件职责 + 需替换的配置项汇总
-├── conf/
-│   ├── hadoop.env                  # HDFS 配置（WebHDFS、副本数=1、权限）
-│   ├── app/config.yaml             # 爬虫/推荐/API/数据源可调参数（唯一配置源）
-│   └── nginx/default.conf          # 反向代理、SPA 回退、gzip
-├── sql/
-│   ├── 01_schema.hql               # ODS/DWD/DWS/ADS 四层建表（18 张表）
-│   ├── 02_etl.hql                  # 清洗、去重、贝叶斯加权、DQ 报告
-│   ├── 03_ads_load.hql             # Staging → ADS
-│   └── mysql/init.sql              # 业务库建表 + 演示账号表结构
-├── app/                            # 应用镜像（Python 3.11）
-│   ├── Dockerfile                  # 构建上下文=仓库根
-│   ├── requirements.txt
-│   ├── datasource/                 # ★ 真实数据源：tmdb.py / movielens.py / sync.py
-│   ├── crawler/                    # 可选抓取源：parser.py / run.py / scheduler.py
-│   ├── etl/run.py                  # 通过 HiveServer2 执行 HQL
-│   ├── rec/                        # features.py / model.py / train.py / warm_cache.py
-│   ├── api/                        # main.py / routes.py / services.py / schemas.py
-│   └── common/                     # config/hive/mysql/redis/client/webhdfs/security/schema/tasks
-├── web/                            # Web 镜像（Nginx + 原生 SPA，无构建步骤）
-├── scripts/
-│   ├── quickstart.sh               # 一键：构建→初始化→真实数据→自检
-│   ├── deploy.sh                   # ★ 一键：GHCR 镜像部署（自动生成 .env）
-│   ├── wsl-check.sh                # Windows + WSL2 本地环境体检（8 项）
-│   ├── fetch_data.sh               # 拉真实数据 + 跑通 ETL→推荐→缓存
-│   ├── bootstrap.sh                # HDFS 目录 + Hive 建表 + 启动全部服务
-│   ├── load_partitions.sh          # 为 ODS/Staging 挂 dt 分区
-│   ├── pipeline_daily.sh           # 日调度流水线
-│   ├── rerun.sh                    # 按 dt 重跑 fetch/etl/rec/ads/cache
-│   ├── healthcheck.sh / backup.sh
-├── tests/                          # 单元测试（数据源映射、解析、模型、SQL、安全）
-├── docs/                           # 需求文档 / 部署文档 / 架构图
-└── .github/workflows/
-    ├── ci.yml                      # 编译 + 单测 + compose 校验
-    └── publish.yml                 # 构建并推送 app/web 镜像到 GHCR
-```
-
----
-
-## 4. 需要你提前配置的参数
-
-复制模板后**必须修改**的项（其余保持默认即可）：
-
-```bash
-cp .env.example .env && chmod 600 .env
-```
-
-| 变量 | 必填 | 说明 | 生成方式 |
-|---|:--:|---|---|
-| `MYSQL_ROOT_PASSWORD` | ✅ | MySQL root 口令，**首次启动后不可改** | `openssl rand -hex 16` |
-| `MYSQL_PASSWORD` | ✅ | 业务账号 `movie` 的口令 | 同上 |
-| `REDIS_PASSWORD` | ✅ | Redis 口令 | 同上 |
-| `JWT_SECRET` | ✅ | 登录 Token 签名密钥，建议 ≥32 字符 | `openssl rand -hex 32` |
-| `USER_HASH_SALT` | ✅ | 用户标识哈希盐，**上线后不可更换**（换了历史评分全部对不上） | `openssl rand -hex 16` |
-| `TMDB_API_KEY` | 二选一 | 用 `DATA_SOURCE=movielens` 时可不填；要用实时榜单/海报则必填 | [申请地址](https://www.themoviedb.org/settings/api) |
-| `DATA_SOURCE` | 建议 | `movielens`（默认，无 Key 可用）/ `tmdb` / `both` | — |
-| `APP_IMAGE` / `WEB_IMAGE` | GHCR 部署必填 | `ghcr.io/<用户名>/movie-rec-app:latest` 等 | 见第 6 节 |
-| `WEB_PORT` / `API_PORT` | 可选 | 默认 8080 / 8000，冲突时改这里 | — |
-| `MOVIELENS_MIN_RATINGS` | 可选 | 影片至少被评分多少次才入库，默认 20 | — |
-
-> 最小可运行配置 = 填好 5 个口令/盐 + 保持 `DATA_SOURCE=movielens`。
-> `scripts/deploy.sh` 会自动为这 5 项生成随机值，无需手工填。
-
----
-
-## 5. 部署方式 A：本地构建镜像
-
-### 5.0 Windows 本地开发（WSL2）
-
-不想买 Linux 服务器，可以在 Windows 上用 WSL2 跑整套。要求 WSL2 + Ubuntu 22.04+，
-**不需要 Docker Desktop**——直接在 Ubuntu 里装 Docker Engine 更轻：
-
-```powershell
-wsl --install -d Ubuntu-22.04          # 已装可跳过
-```
-
-```bash
-# 以下在 WSL 的 Ubuntu 里执行
-sudo apt update && sudo apt install -y docker.io docker-compose-plugin openssl
-sudo systemctl enable --now docker
-sudo usermod -aG docker $USER
-```
-
-然后在 **PowerShell 里执行 `wsl --shutdown`**，重新进入 WSL 让 docker 组生效。
-
-```bash
-# 关键：项目必须在 ext4 上，不能留在 /mnt/c
-cp -a /mnt/c/Users/<你>/path/to/movie-rec ~/movie-rec
-cd ~/movie-rec
-bash scripts/wsl-check.sh        # 环境体检，8 项全 OK 再往下
-bash scripts/quickstart.sh
-```
-
-访问 `http://localhost:8080/`（WSL2 会自动把端口映射到 Windows 的 localhost）。
-
-WSL 特有注意点：
-
-| 项 | 说明 |
+| 项 | 内容 |
 |---|---|
-| 项目位置 | **必须在 `~/` 下**。`/mnt/c` 是 9p 挂载，HDFS/PG/MySQL 数据卷会权限错乱、DataNode 起不来 |
-| 内存 | WSL 默认只给物理内存的 50%。在 `%USERPROFILE%\.wslconfig` 里加 `[wsl2]` + `memory=20GB`，然后 `wsl --shutdown` |
-| 系统盘 | `docker compose down -v` 才能释放 HDFS 数据卷；WSL 的 `ext4.vhdx` 只增不减，必要时 `wsl --manage Ubuntu-22.04 --resize` 或 `Optimize-VHD` |
-| 开机自启 | WSL 不会自启，每次开机后进 WSL 跑 `docker compose up -d` |
-
-### 5.1 环境要求（Linux 服务器）
-
-- Linux（Ubuntu 22.04/24.04、CentOS Stream 9 均可），**内存 ≥ 8 GB（推荐 16 GB）**，磁盘 ≥ 40 GB
-- Docker Engine ≥ 24 + Docker Compose Plugin v2
-- 仅放行 `8080`、`8000`
-
-```bash
-sudo apt update && sudo apt install -y docker.io docker-compose-plugin git openssl
-sudo systemctl enable --now docker
-sudo usermod -aG docker $USER    # 重新登录生效
-```
-
-### 5.2 三步启动
-
-```bash
-git clone https://github.com/<你的用户名>/movie-rec.git && cd movie-rec
-cp .env.example .env && chmod 600 .env
-vim .env                          # 改 5 个口令/盐，可选填 TMDB_API_KEY
-bash scripts/quickstart.sh
-```
-
-`quickstart.sh` 会依次：构建镜像 → 启动 HDFS/Hive 并建表 → 启动业务服务 → 拉取真实数据并跑通 ETL/推荐/缓存 → 健康自检。
-
-### 5.3 等价的分步命令
-
-```bash
-docker compose build                      # 构建 app + web 镜像
-bash scripts/bootstrap.sh                 # HDFS 目录 + Hive 建表 + 启动全部服务
-bash scripts/fetch_data.sh "" movielens   # 真实数据：MovieLens
-# 或 bash scripts/fetch_data.sh "" both    # TMDB 元数据 + MovieLens 评分（需 Key）
-bash scripts/healthcheck.sh
-```
-
-首次启动 Hive 需要 2~3 分钟（Metastore 建 schema），属正常现象。
+| 存储 | Hadoop 3.2.1（1 NameNode + 1 DataNode，副本数 1） |
+| 数仓 | Hive 2.3.0，Metastore 独立部署在 PostgreSQL 上，ODS/DWD/DWS/ADS 四层 |
+| 计算 | Hive on MapReduce，`hive.exec.mode.local.auto=true` 本地模式，单机不开 YARN |
+| 数据源 | TMDB API v3（实时榜单/元数据）、GroupLens MovieLens（真实评分矩阵）、豆瓣页面（可选） |
+| 推荐 | 贝叶斯加权热度 + ItemCF 余弦相似 + TF-IDF 内容相似，融合 0.6 / 0.3 / 0.1 |
+| 在线 | FastAPI + MySQL 8 + Redis 7.2 + Nginx 单页前端 |
+| 编排 | 12 个 Compose 服务：10 个常驻 + 2 个 `profiles: jobs` 一次性任务 |
 
 ---
 
-## 6. 部署方式 B：GHCR 镜像一键部署
+## 目录
 
-### 6.1 先让 GitHub 构建镜像
+| 章节 | 你会得到什么 |
+|---|---|
+| [1 系统定位](#1-系统定位) | 这套系统能干什么、边界在哪 |
+| [2 架构](#2-架构) | 部署拓扑图、数据流水线图、服务与端口清单 |
+| [3 部署前置](#3-部署前置) | 机器规格、Docker、端口、目录 |
+| [4 方式一：源码部署](#4-方式一源码部署) | clone → 改 5 个口令 → 一条命令 |
+| [5 方式二：镜像部署](#5-方式二镜像部署) | 直接用 GitHub 构建好的 GHCR 镜像 |
+| [6 访问 Hadoop 数据](#6-访问-hadoop-数据hdfs) | HDFS 目录布局、`hdfs dfs`、WebHDFS REST |
+| [7 部署与接入 Hive](#7-部署与接入-hive) | 连接参数、beeline / PyHive / JDBC、库表清单、分区维护 |
+| [8 远程访问与安全边界](#8-远程访问与安全边界) | 只有 2 个端口对外，其余走 SSH 隧道 |
+| [9 部署验证](#9-部署验证) | 9 项自检 + 3 条手工核对 |
+| [10 API 速查](#10-api-速查) | 接口清单与调用示例 |
+| [11 数据更新](#11-数据更新) · [12 日常运维](#12-日常运维) · [13 排错](#13-排错) · [14 数据许可](#14-数据来源与许可) | 上线之后的事 |
+| [附录](#附录-a-配置项总表) | 配置项总表、目录结构 |
 
-推送到 `main` 或打 `v*` 标签都会触发 `.github/workflows/publish.yml`：
+---
+
+## 1 系统定位
+
+一句话：**用 Hadoop/Hive 做离线数仓算推荐，用 MySQL/Redis 支撑在线查询，前端开箱可浏览。**
+
+| 能力 | 实现方式 |
+|---|---|
+| 影片元数据入库 | TMDB API / MovieLens / 可选豆瓣页面 → 落 TSV → WebHDFS 写入 HDFS → Hive ODS 外部表 |
+| 清洗与建模 | `etl.run` 执行 `sql/02_etl.hql`，ODS → DWD（维度/事实）→ DWS（统计/画像），ORC + SNAPPY |
+| 每日可重复跑 | 全量按 `dt` 分区、`INSERT OVERWRITE` 幂等，同一 `dt` 重跑不会产生重复行 |
+| 个性化推荐 | `rec.train` 从 DWD 读评分矩阵，算 ItemCF + 内容相似 + 热度，写 `ads.rec_result` |
+| 相似影片 / 热度榜 | `ads.rec_similar`、`ads.rec_hot` |
+| 在线查询 | ADS 结果装载进 MySQL 快照表 + Redis 预热，FastAPI 读缓存/快照返回 |
+| 冷启动 | 没有推荐结果的用户回落到热度榜，`reason=cold` |
+| 反馈闭环 | `/api/v1/feedback` 记录收藏/评分，下次计算时排除已看 |
+
+关于“实时”的准确说法：**取数是实时的（TMDB 每次同步拉当日榜单），推荐计算是离线批处理（默认每天 03:30）**。在线请求链路里没有 Hive，见 [2.2](#22-数据流水线)。
+
+---
+
+## 2 架构
+
+### 2.1 部署拓扑
+
+单台 Linux 主机，一个 Compose 项目 `movie-rec`，一个 bridge 网络 `movie-net`（172.28.0.0/16），容器之间用服务名互访。
+
+![MovieRec 部署拓扑](docs/architecture.svg)
+
+> 图源文件 `docs/architecture.svg`，随代码一起维护；修改容器或端口时同步更新。
+
+三个要点：
+
+- 只有 `8080`（Web）和 `8000`（API）绑在 `0.0.0.0`；HDFS、Hive、MySQL、Redis 全部绑 `127.0.0.1`，本机可用、外网进不来。远程访问见 [第 8 章](#8-远程访问与安全边界)。
+- `mr-etl` / `mr-rec` 带 `profiles: ["jobs"]`，`docker compose up -d` **不会**启动它们，必须显式 `docker compose --profile jobs run --rm ...`。这是刻意的：ETL 与训练要按 `dt` 一次性执行，不该常驻。
+- `mr-api` 对 Hive 只做健康探测（`/api/v1/health`），不在推荐链路上。
+
+### 2.2 数据流水线
+
+```mermaid
+flowchart LR
+  S1["TMDB API v3<br/>实时榜单/元数据"]
+  S2["GroupLens MovieLens<br/>真实评分矩阵"]
+  S3["豆瓣页面<br/>可选，默认关闭"]
+
+  SY["datasource.sync<br/>落 TSV 到 ./data/raw"]
+
+  subgraph BD["HDFS + Hive 2.3.0"]
+    direction TB
+    H1["ODS 外部表<br/>/warehouse/ods/表名/dt=YYYY-MM-DD"]
+    H2["DWD / DWS<br/>ORC + SNAPPY"]
+    H3["ADS<br/>rec_result / rec_similar / rec_hot"]
+  end
+
+  M1["MySQL 8<br/>movie_snapshot / rec_result"]
+  R1["Redis 7.2<br/>rec:user:id / rec:hot"]
+  A1["FastAPI<br/>/api/v1/*"]
+
+  S1 --> SY
+  S2 --> SY
+  S3 -.-> SY
+  SY -->|"WebHDFS 写入"| H1
+  H1 -->|"etl.run"| H2
+  H2 -->|"rec.train"| H3
+  H3 -->|"装载快照"| M1
+  H3 -->|"warm_cache"| R1
+  M1 --> A1
+  R1 --> A1
+```
+
+**在线请求实际读谁** —— 这里容易记错，按代码里的真实顺序：
+
+| 顺序 | 数据来源 | 何时命中 |
+|---|---|---|
+| 1 | Redis `rec:user:<user_id>` | 推荐任务刚跑完、缓存未过期（TTL 6 小时） |
+| 2 | MySQL `rec_result` 快照 | 缓存失效，按最新 `dt` 读快照表 |
+| 3 | MySQL 热度榜 `movie_snapshot` | 该用户没有推荐结果（新用户/游客） |
+
+Hive 不在请求链路上：它只在 `/api/v1/health` 被探活，以及被 `etl` / `rec` 两个离线任务读写。所以“推荐接口快不快”与 Hive 无关，“推荐结果新不新”取决于最近一次 `dt` 跑没跑。
+
+### 2.3 服务清单
+
+| 服务 | 容器名 | 镜像 | 端口（宿主） | 启动 | 作用 |
+|---|---|---|---|---|---|
+| namenode | mr-namenode | bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8 | 9870、9000 | 常驻 | HDFS 元数据、WebHDFS 入口 |
+| datanode | mr-datanode | bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8 | 9864 | 常驻 | HDFS 数据块 |
+| hive-metastore-postgresql | mr-hive-pg | bde2020/hive-metastore-postgresql:2.3.0 | 5432 | 常驻 | Hive 元数据库 |
+| hive-metastore | mr-hive-metastore | bde2020/hive:2.3.0-postgresql-metastore | 9083 | 常驻 | Metastore thrift 服务 |
+| hive-server | mr-hive-server | bde2020/hive:2.3.0-postgresql-metastore | 10000、10002 | 常驻 | HiveServer2，SQL 入口 |
+| mysql | mr-mysql | mysql:8.0 | 3306 | 常驻 | 业务库：账号、行为、快照、任务 |
+| redis | mr-redis | redis:7.2-alpine | 6379 | 常驻 | 推荐缓存、已看集合 |
+| api | mr-api | 本项目 app 镜像 | 8000 | 常驻 | FastAPI，2 worker |
+| crawler | mr-crawler | 本项目 app 镜像 | 无 | 常驻 | 定时同步数据源 |
+| web | mr-web | 本项目 web 镜像 | 8080 | 常驻 | Nginx + 单页前端 |
+| etl | mr-etl | 本项目 app 镜像 | 无 | `--profile jobs` | 清洗建模 |
+| recommender | mr-rec | 本项目 app 镜像 | 无 | `--profile jobs` | 训练 + ADS 装载 + 预热缓存 |
+
+### 2.4 端口与暴露面
+
+| 端口 | 绑定 | 用途 | 对外 |
+|---|---|---|---|
+| 8080 | 0.0.0.0 | Web 界面（`/api/` 反代到 api:8000） | 是 |
+| 8000 | 0.0.0.0 | REST API、`/docs`、`/metrics` | 是（可只放内网） |
+| 9870 | 127.0.0.1 | NameNode UI + WebHDFS | 否 |
+| 9000 | 127.0.0.1 | HDFS RPC | 否 |
+| 9864 | 127.0.0.1 | DataNode UI + WebHDFS 数据通道 | 否 |
+| 9083 | 127.0.0.1 | Hive Metastore | 否 |
+| 10000 | 127.0.0.1 | HiveServer2 | 否 |
+| 10002 | 127.0.0.1 | HiveServer2 Web UI | 否 |
+| 5432 | 127.0.0.1 | Metastore 的 PostgreSQL | 否 |
+| 3306 | 127.0.0.1 | MySQL | 否 |
+| 6379 | 127.0.0.1 | Redis | 否 |
+
+---
+
+## 3 部署前置
+
+### 3.1 机器规格
+
+| 项 | 最低 | 推荐 | 说明 |
+|---|---|---|---|
+| CPU | 2 核 | 4 核 | Hive 本地模式下 MapReduce 以单核为主 |
+| 内存 | 8 GB | 16 GB | `mem_limit` 合计约 10.7 GB（是上限不是占用），稳态实测 6~8 GB |
+| 磁盘 | 30 GB 空闲 | 60 GB | 镜像约 5 GB，另加 HDFS / MySQL 数据卷 |
+| 系统 | 任一 x86_64 Linux | Ubuntu 22.04 / Debian 12 / Rocky 9 | 内核 ≥ 3.10 |
+| Docker | Engine 24+ 与 Compose v2 | 同上 | `docker compose version` 能跑即可 |
+
+8 GB 内存的机器必须下调 `mem_limit`，否则 HiveServer2 可能被 OOM killer 杀掉，见 [附录 A](#附录-a-配置项总表)。
+
+### 3.2 安装 Docker
+
+已装 Docker 的跳过。Debian/Ubuntu 系：
 
 ```bash
-git tag v1.0.0 && git push origin v1.0.0
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker "$USER"      # 之后必须重新登录，组信息才生效
+newgrp docker                        # 或直接退出重登
+docker compose version               # 期望 v2.x
 ```
 
-在仓库 **Actions → Publish images to GHCR** 查看进度，产物为：
+> 只需要 Docker。**不要**另外装 Hadoop、Hive、MySQL、Redis、JDK —— 镜像里都有，宿主机装了反而抢端口。
 
-```
-ghcr.io/<用户名>/movie-rec-app:v1.0.0   （同时打 latest、1.0、sha-xxxx）
-ghcr.io/<用户名>/movie-rec-web:v1.0.0
-```
-
-> 私有包需授权：GitHub → Packages → 该包 → Package settings → 关联仓库，或在服务器执行
-> `echo $PAT | docker login ghcr.io -u <用户名> --password-stdin`（PAT 需 `read:packages`）。
-> 想免登录拉取，把 Package 可见性改为 public。
-
-### 6.2 一条命令部署
+### 3.3 端口检查
 
 ```bash
-git clone https://github.com/<你的用户名>/movie-rec.git && cd movie-rec
-bash scripts/deploy.sh --owner <你的用户名> --source movielens
+ss -tlnp | grep -E ':(8080|8000)\s' && echo "端口被占用" || echo "8080/8000 空闲"
 ```
 
-`deploy.sh` 自动完成：校验环境 → 生成 `.env`（随机口令）→ 拉 GHCR 镜像 → 启动 → 初始化 HDFS/Hive → 拉真实数据 → 健康自检。
+`8080` / `8000` 被占用时改 `.env` 的 `WEB_PORT` / `API_PORT`。中间件端口（9870、10000、3306、6379 等）只绑本地，若与本机已有服务冲突，改 `docker-compose.yml` 里对应 `ports` 的**左边**（例如 `127.0.0.1:19000:9000`），不影响容器间通信。
 
-常用参数：
+### 3.4 目录与权限
 
 ```bash
-bash scripts/deploy.sh --owner gxfdev --source both --tmdb-key <KEY>   # TMDB+MovieLens
-bash scripts/deploy.sh --owner gxfdev --tag v1.0.0                     # 指定镜像版本
-bash scripts/deploy.sh --owner gxfdev --skip-data                      # 只起服务，稍后再灌数据
+git clone https://github.com/gxfdev/movie-rec.git
+cd movie-rec
+mkdir -p data/{raw,failed,state,movielens,exports} logs/{api,crawler,etl,rec,nginx}
 ```
 
-### 6.3 手动等价步骤（不想用脚本时）
+`data/` 与 `logs/` 是 bind mount。若之前用 `sudo` 跑过、属主变成 `root`，先 `sudo chown -R "$USER":"$USER" data logs`，否则容器写日志会失败。
+
+---
+
+## 4 方式一：源码部署
+
+适合要改代码、调推荐参数，或没有外网访问 GHCR 的场景。**镜像在本机构建**，首次约 3~6 分钟。
+
+### 4.1 准备 `.env`
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+五个必须替换的值（不换不会启动失败，但等于把口令公开在仓库里）：
+
+```bash
+sed -i "s|^MYSQL_ROOT_PASSWORD=.*|MYSQL_ROOT_PASSWORD='$(openssl rand -hex 16)'|" .env
+sed -i "s|^MYSQL_PASSWORD=.*|MYSQL_PASSWORD='$(openssl rand -hex 16)'|" .env
+sed -i "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD='$(openssl rand -hex 16)'|" .env
+sed -i "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -hex 32)|" .env
+sed -i "s|^USER_HASH_SALT=.*|USER_HASH_SALT=$(openssl rand -hex 16)|" .env
+```
+
+| 变量 | 说明 |
+|---|---|
+| `MYSQL_ROOT_PASSWORD` | MySQL root 口令，**仅首次创建数据卷时生效**，之后改 `.env` 不会同步 |
+| `MYSQL_PASSWORD` | 业务账号 `movie` 的口令，同上 |
+| `REDIS_PASSWORD` | Redis 口令 |
+| `JWT_SECRET` | 登录 Token 签名密钥，建议 ≥ 32 字符 |
+| `USER_HASH_SALT` | 用户标识哈希盐，**上线后不要再换**，换了历史评分的 `user_hash` 全部对不上 |
+
+### 4.2 一条命令启动
+
+```bash
+bash scripts/quickstart.sh
+```
+
+脚本行为：
+
+1. 没有 `.env` → 从 `.env.example` 复制一份，提示改口令后退出（所以第一次跑会“什么都没干就结束”，正常）；
+2. 有 `.env` → `docker compose build api crawler web` 构建应用镜像；
+3. `bootstrap.sh`：起 HDFS → 建目录 → 起 Hive → 建四层表 → 起业务服务；
+4. `fetch_data.sh`：拉真实数据 → ETL → 训练 → 预热缓存；
+5. `healthcheck.sh`：9 项自检。
+
+### 4.3 分步执行（等价，便于排错）
+
+```bash
+docker compose build api crawler web          # 1. 构建镜像
+bash scripts/bootstrap.sh                     # 2. 起基础设施 + 建表（首次 2~3 分钟）
+bash scripts/fetch_data.sh                    # 3. 拉数据 + 跑通流水线
+bash scripts/healthcheck.sh                   # 4. 自检
+```
+
+只想起服务、暂时不要数据：
+
+```bash
+bash scripts/bootstrap.sh
+docker compose up -d
+```
+
+此时 Web 能打开、热度榜为空，`/api/v1/recommend` 返回 `50302 推荐结果尚未生成`。
+
+### 4.4 首次启动时间预期
+
+| 阶段 | 耗时 | 期间正常现象 |
+|---|---|---|
+| 拉基础镜像 | 3~5 分钟 | 8 个镜像约 4~5 GB |
+| 构建 app 镜像 | 3~6 分钟 | pip 装 scipy / scikit-learn 较慢 |
+| HDFS 就绪 | 30~60 秒 | `mr-datanode` 短暂 unhealthy |
+| Metastore 建 schema | 2~3 分钟 | `mr-hive-server` 一直 unhealthy，属正常 |
+| 建表 + 首轮数据 | 2~5 分钟 | 取决于 MovieLens 规模与 CPU |
+
+国内网络建议先给 Docker 配镜像加速，否则拉 bde2020 系列镜像会很慢。
+
+---
+
+## 5 方式二：镜像部署
+
+镜像由 GitHub Actions 在推送到 `main` / 打 `v*` tag 时自动构建并推到 GHCR。**服务器上不构建任何东西**，只拉现成镜像。
+
+### 5.1 镜像与 tag
+
+| 镜像 | 内容 | 对应 Dockerfile |
+|---|---|---|
+| `ghcr.io/<owner>/movie-rec-app` | Python 3.11 + FastAPI + 数据源 / ETL / 推荐代码 | `app/Dockerfile`（构建上下文 = 仓库根） |
+| `ghcr.io/<owner>/movie-rec-web` | Nginx 1.25 + 静态前端 | `web/Dockerfile`（构建上下文 = `./web`） |
+
+| tag | 触发条件 |
+|---|---|
+| `latest` | 推送到默认分支 |
+| `1.2.3` / `1.2` | 打 `v1.2.3` tag（semver） |
+| `sha-abc1234` | 每次推送，用于回滚到具体提交 |
+| `pr-12` | Pull Request，仅构建验证不推送 |
+
+生产建议锁 `sha-xxxxxxx` 或 `v1.2.3`，不要用 `latest` 漂移。
+
+### 5.2 一条命令部署
+
+```bash
+git clone https://github.com/gxfdev/movie-rec.git
+cd movie-rec
+bash scripts/deploy.sh --owner gxfdev
+```
+
+`deploy.sh` 做的事：检查 docker → 用 `.env.ghcr.example` 生成 `.env`（自动填 5 个随机口令）→ 把 `APP_IMAGE` / `WEB_IMAGE` 换成 `ghcr.io/<owner>/...` → `docker compose pull api web` → `up -d --no-build` → `bootstrap.sh` → `fetch_data.sh` → `healthcheck.sh`。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--owner` | 从 `git remote` 推断 | GitHub 用户名/组织名，**自动转小写**（GHCR 要求） |
+| `--source` | `movielens` | `movielens` / `tmdb` / `both` |
+| `--tmdb-key` | 空 | 用 TMDB 时必填 |
+| `--tag` | `latest` | 指定 `sha-xxxxxxx` 可锁定版本 |
+| `--skip-data` | 关 | 只起服务，不拉数据 |
+
+```bash
+# 两路数据合并，效果最好（需 TMDB Key）
+bash scripts/deploy.sh --owner gxfdev --source both --tmdb-key <你的Key>
+
+# 锁定某个提交的镜像，先不灌数据
+bash scripts/deploy.sh --owner gxfdev --tag sha-abc1234 --skip-data
+```
+
+### 5.3 手动步骤（不用脚本）
 
 ```bash
 cp .env.ghcr.example .env && chmod 600 .env
-sed -i "s|OWNER|<你的用户名>|g" .env
-vim .env                                  # 改口令/盐
-docker compose pull && docker compose up -d
+sed -i "s|OWNER|gxfdev|g" .env            # 替换两处镜像地址里的 OWNER
+# 同样把 5 个口令换成随机值（见 4.1）
+
+docker compose pull api web               # 只拉应用镜像
+docker compose up -d --no-build           # 基础镜像仍从 Docker Hub 拉
 bash scripts/bootstrap.sh
-bash scripts/fetch_data.sh "" movielens
+bash scripts/fetch_data.sh
+bash scripts/healthcheck.sh
 ```
 
----
+### 5.4 私有包需要登录
 
-## 7. 镜像构建与使用
-
-### 7.1 构建
+GHCR 上的包默认继承仓库可见性，仓库私有则拉取返回 401：
 
 ```bash
-docker compose build                      # 一次构建 app 与 web 两个镜像
-docker images | grep movie-rec
-# movie-rec/app:1.0   movie-rec/web:1.0
+echo "$GITHUB_PAT" | docker login ghcr.io -u gxfdev --password-stdin
 ```
 
-> **注意构建上下文**：app 镜像需要同时打包 `app/` 与 `conf/app/config.yaml`，
-> 因此 context 必须是仓库根、Dockerfile 为 `app/Dockerfile`（compose 与 CI 已如此配置）。
-> 直接 `docker build ./app` 会缺少默认配置。
+`GITHUB_PAT` 需要 `read:packages` 权限。或者到 GitHub → 个人头像 → Packages → 该包 → Package settings → Change visibility，改为 public。
 
-手动构建等价命令：
+### 5.5 两种方式怎么选
 
-```bash
-docker build -f app/Dockerfile -t movie-rec/app:1.0 .
-docker build -f web/Dockerfile -t movie-rec/web:1.0 ./web
-```
-
-### 7.2 推送到自己的镜像仓库
-
-```bash
-docker tag movie-rec/app:1.0 registry.example.com/movie-rec/app:1.0
-docker push registry.example.com/movie-rec/app:1.0
-```
-
-### 7.3 单独运行 API 容器（复用已启动的中间件）
-
-```bash
-docker run -d --name mr-api-test --network movie-rec_movie-net -p 8001:8000 \
-  -e MYSQL_HOST=mysql -e MYSQL_USER=movie -e MYSQL_PASSWORD=<口令> -e MYSQL_DB=movie_rec \
-  -e REDIS_HOST=redis -e REDIS_PASSWORD=<口令> \
-  -e HIVE_HOST=hive-server -e HIVE_PORT=10000 \
-  -e JWT_SECRET=<密钥> -e USER_HASH_SALT=<盐> \
-  movie-rec/app:1.0 uvicorn api.main:app --host 0.0.0.0 --port 8000
-```
-
-> 网络名默认是 `<compose项目名>_movie-net`，本仓库固定为 `movie-net`（`name: movie-rec` 时会变成 `movie-rec_movie-net`），可用 `docker network ls` 确认。
-
-### 7.4 离线/内网分发
-
-```bash
-docker save movie-rec/app:1.0 movie-rec/web:1.0 -o movie-rec-images.tar
-# 目标机
-docker load -i movie-rec-images.tar
-```
-
-### 7.5 镜像 tag 规则
-
-| 触发 | 产物 tag |
-|---|---|
-| push `main` | `latest`、`sha-<短哈希>` |
-| push tag `v1.2.3` | `1.2.3`、`1.2`、`v1.2.3`、`latest`、`sha-<短哈希>` |
-| PR | 仅构建校验，不推送 |
-
----
-
-## 8. 运行验证
-
-### 8.1 容器与中间件
-
-```bash
-docker compose ps                                  # 10 个常驻服务 Up，api/mysql/redis healthy
-curl -s http://127.0.0.1:9870/ -o /dev/null -w '%{http_code}\n'   # 200
-docker exec mr-namenode hdfs dfsadmin -report | grep Live         # Live datanodes (1)
-```
-
-### 8.2 数据是真的
-
-```bash
-# 抽样看真实片名/年份/评分（不是 test movie 这类占位）
-docker exec -it mr-hive-server beeline \
-  -u 'jdbc:hive2://localhost:10000/default;auth=noSasl' -n root -e "
-  select subject_id, title, release_year, douban_score, score_count
-  from dwd.dim_movie order by score_count desc limit 10;"
-
-# 评分矩阵规模
-docker exec -it mr-hive-server beeline \
-  -u 'jdbc:hive2://localhost:10000/default;auth=noSasl' -n root -e "
-  select count(*) ratings, count(distinct user_hash) users from dwd.fact_user_rating;"
-
-# 数据质量报告（应全部 PASS/WARN，无 FAIL）
-docker exec -it mr-hive-server beeline \
-  -u 'jdbc:hive2://localhost:10000/default;auth=noSasl' -n root -e "
-  select rule_name, bad_rate, status from dwd.dq_report;"
-```
-
-### 8.3 接口
-
-```bash
-curl -s http://127.0.0.1:8000/api/v1/health | jq .
-curl -s 'http://127.0.0.1:8000/api/v1/hot?size=5' | jq '.data.items[].title'
-curl -s 'http://127.0.0.1:8000/api/v1/movies/search?genre=动画&year_from=2010&size=5' | jq '.data.total'
-```
-
-### 8.4 个性化推荐（用真实活跃用户）
-
-```bash
-# 1) 取一个评分记录最多的真实用户
-docker exec -it mr-hive-server beeline \
-  -u 'jdbc:hive2://localhost:10000/default;auth=noSasl' -n root -e "
-  select user_hash, count(*) c from dwd.fact_user_rating
-  group by user_hash order by c desc limit 5;"
-
-# 2) 用该 user_hash 请求推荐（应返回 reason=cf/content 的影片，而非全是 cold）
-curl -s 'http://127.0.0.1:8000/api/v1/recommend?user_id=<上一步的 user_hash>&size=10' | jq '.data.items[] | {title, score, reason}'
-```
-
-### 8.5 Web
-
-浏览器打开 `http://<服务器IP>:8080/`：首页热门榜、搜索筛选、详情页相似推荐；
-点「游客体验」会调用 `/api/v1/auth/guest` 生成真实游客身份并展示推荐（游客无历史行为，`reason=cold` 属正常）。
-
----
-
-## 9. 数据更新与实时性
-
-| 场景 | 命令 | 说明 |
+| | 源码部署 | 镜像部署 |
 |---|---|---|
-| 每日更新（推荐） | `crontab`: `0 3 * * * cd /path/movie-rec && bash scripts/pipeline_daily.sh >> logs/pipeline.log 2>&1` | 采集/同步 → ETL → 推荐 → 缓存 |
-| 手动拉最新榜单 | `bash scripts/fetch_data.sh "" tmdb` | 拉取 `trending/day` + `now_playing`，即"实时新片" |
-| 更新评分矩阵 | 删除 `data/movielens/` 后重跑 `fetch_data.sh "" movielens` | 换 `ml-25m` 只需改 `MOVIELENS_URL` |
-| 只跑增量 | `docker compose run --rm crawler python -m datasource.sync --source tmdb --pages 1` | 单页 20 部，适合每小时跑 |
-| 按天重跑 | `bash scripts/rerun.sh etl 2026-11-27` | 支持 `fetch/etl/rec/ads/cache` |
-
-ODS 按 `dt` 分区保留每日快照，DWD 每次取 `crawl_time` 最新记录做全量覆盖，因此重复执行**幂等**，不会产生重复行。
+| 需要本机构建 | 是 | 否 |
+| 首次耗时 | 10~15 分钟 | 5~8 分钟 |
+| 改代码后 | `docker compose up -d --build` | 改代码 → 推送 → 等 Actions → 改 tag → `pull` |
+| 依赖外网 | 只需 Docker Hub | Docker Hub + GHCR |
+| 适用 | 开发调试、内网离线（可 `docker save` 导出） | 生产、多机、快速验证 |
 
 ---
 
-## 10. API 速查
+## 6 访问 Hadoop 数据（HDFS）
 
-统一响应：`{"code":0,"message":"ok","data":{...},"trace_id":"..."}`
+部署完成后 HDFS 已经在跑。它不是黑盒，下面三种方式都能直接读写。
+
+### 6.1 目录布局
+
+`bootstrap.sh` 会建好这些目录（`hdfs dfs -chmod -R 777`，且 `dfs.permissions.enabled=false`，别指望它做权限隔离）：
+
+| HDFS 路径 | 内容 | 谁写入 |
+|---|---|---|
+| `/warehouse/ods/movie/dt=YYYY-MM-DD/` | 影片 TSV（`\001` 分隔） | `datasource.sync` / `crawler.run` |
+| `/warehouse/ods/movie_credit/dt=…/` | 演职员 TSV | 同上 |
+| `/warehouse/ods/user_rating/dt=…/` | 用户评分 TSV | 同上 |
+| `/warehouse/ods/crawl_log/dt=…/` | 采集/同步日志 | 同上 |
+| `/warehouse/staging/rec_result/dt=…/` | 推荐结果 TSV，等 Hive 转入 ADS | `rec.train` |
+| `/warehouse/staging/rec_similar/dt=…/` | 相似影片 TSV | `rec.train` |
+| `/warehouse/staging/eval_report/dt=…/` | 离线评估 TSV | `rec.train` |
+| `/user/hive/warehouse/{ods,dwd,dws,ads}.db/` | Hive 内部表数据（ORC） | Hive |
+| `/backup/` | 备份落点 | `scripts/backup.sh` |
+| `/tmp/hive/` | Hive 临时目录 | Hive |
+
+为什么推荐结果要绕一圈走 staging：Python 侧算完用 WebHDFS 写成文本，再由 `sql/03_ads_load.hql` 从 staging 外部表 `INSERT OVERWRITE` 进 ORC 的 `ads.*`。这样 Python 不需要 ORC 写能力，ADS 仍然是列式存储。
+
+### 6.2 方式一：容器内 `hdfs dfs`
+
+最直接，不用装任何客户端：
+
+```bash
+docker exec -it mr-namenode hdfs dfs -ls /warehouse/ods
+docker exec -it mr-namenode hdfs dfs -ls -R /warehouse/ods/movie
+docker exec -it mr-namenode hdfs dfs -du -h /warehouse
+docker exec -it mr-namenode hdfs dfs -count /warehouse/ods/movie
+```
+
+看某天的数据：
+
+```bash
+docker exec mr-namenode hdfs dfs -cat "/warehouse/ods/movie/dt=2026-11-28/"*.tsv | head -2
+```
+
+各分区行数一眼看清：
+
+```bash
+for d in $(docker exec mr-namenode hdfs dfs -ls /warehouse/ods/movie | awk '/dt=/{print $NF}'); do
+  echo -n "$d  "
+  docker exec mr-namenode hdfs dfs -cat "$d/*.tsv" | wc -l
+done
+```
+
+### 6.3 方式二：WebHDFS REST
+
+NameNode 已开 WebHDFS（`dfs.webhdfs.enabled=true`），9870 绑在本地，宿主机直接 curl：
+
+```bash
+# 列目录
+curl -s "http://127.0.0.1:9870/webhdfs/v1/warehouse/ods?op=LISTSTATUS&user.name=root" \
+  | python3 -m json.tool | head -40
+
+# 读文件（-L 必须带：OPEN 会 307 重定向到 DataNode 9864）
+curl -sL "http://127.0.0.1:9870/webhdfs/v1/warehouse/ods/movie?op=LISTSTATUS&user.name=root"
+
+# 建目录
+curl -s -X PUT "http://127.0.0.1:9870/webhdfs/v1/tmp/demo?op=MKDIRS&user.name=root"
+```
+
+取某个分区的文件名再读内容：
+
+```bash
+F=$(curl -s "http://127.0.0.1:9870/webhdfs/v1/warehouse/ods/movie?op=LISTSTATUS&user.name=root" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['FileStatuses']['FileStatus'][0]['pathSuffix'])")
+curl -sL "http://127.0.0.1:9870/webhdfs/v1/warehouse/ods/movie/$F?op=OPEN&user.name=root" | head -2
+```
+
+机器上没有 `python3` 的话，把 `| python3 -m json.tool` 去掉，JSON 原样也能看。
+
+### 6.4 写入数据的正确姿势
+
+WebHDFS 写文件是**两步**，这是自建客户端最容易踩的坑：
+
+1. `PUT /webhdfs/v1/<path>?op=CREATE&overwrite=true` → 返回 `307`，`Location` 指向某个 DataNode；
+2. 带 `Expect: 100-continue`，把**文件内容** PUT 到那个 `Location`。
+
+项目里 `app/common/webhdfs.py` 就是这么实现的。所以 DataNode 的 `9864` 必须可达 —— 这也是它被映射出来的原因。用 `requests` 时**不要**图省事写 `allow_redirects=True` 去传文件流：重定向会丢掉 body，最终写进 HDFS 的是 0 字节文件。
+
+手工放一个文件进 HDFS（走容器更省事）：
+
+```bash
+docker cp ./some.tsv mr-namenode:/tmp/some.tsv
+docker exec mr-namenode hdfs dfs -put -f /tmp/some.tsv /warehouse/ods/movie/dt=2026-11-28/
+```
+
+放进去之后**记得挂分区**，否则 Hive 查不到，见 [7.8](#78-分区维护)。
+
+### 6.5 NameNode UI
+
+浏览器打开 `http://<服务器>:9870`（远程需先建隧道，见第 8 章），Utilities → Browse the file system 可图形化浏览、下载、看副本状态。
+
+---
+
+## 7 部署与接入 Hive
+
+### 7.1 Hive 由三个容器组成
+
+| 容器 | 角色 | 说明 |
+|---|---|---|
+| `mr-hive-pg` | 元数据库（PostgreSQL） | 只存表结构/分区/列定义，**不存业务数据** |
+| `mr-hive-metastore` | Metastore（thrift 9083） | 把元数据翻译成 HDFS 路径，供 HiveServer2 与外部客户端使用 |
+| `mr-hive-server` | HiveServer2（thrift 10000） | 真正执行 SQL 的入口，Web UI 在 10002 |
+
+执行引擎是 MapReduce，但开了 `hive.exec.mode.local.auto=true`、`inputbytes.per.reducer=134217728`，小数据量下自动本地执行。**项目没有部署 YARN，也不需要** —— 看到 `mapreduce.framework.name=local` 是预期行为，不是配置缺失。
+
+### 7.2 连接参数
+
+| 参数 | 值 | 备注 |
+|---|---|---|
+| host | `hive-server`（容器内）/ `127.0.0.1`（宿主机） | 容器间用服务名，Docker 内置 DNS |
+| port | `10000` | HiveServer2 thrift |
+| auth | `NOSASL` | 未启用 Kerberos/LDAP；连接串写 `auth=noSasl` 等价，大小写不敏感 |
+| 用户名 | 任意（如 `root`） | NOSASL 下不校验，但参数位必须传 |
+| database | `default` | 跨库查询用 `ods.` / `dwd.` / `dws.` / `ads.` 前缀 |
+| metastore | `thrift://hive-metastore:9083` | 仅容器内部使用，客户端不用管 |
+
+连不上先确认两件事：`docker compose ps` 里 `mr-hive-server` 是 `healthy`；`auth` 参数有没有漏 —— 漏了会卡在 SASL 握手然后超时，报错通常只有一句 `TSocket read 0 bytes`，很难反推原因。
+
+### 7.3 beeline
+
+容器内执行（最稳，不依赖宿主机环境）：
+
+```bash
+# 单条
+docker exec -i mr-hive-server beeline \
+  -u "jdbc:hive2://localhost:10000/default;auth=noSasl" -n root \
+  -e "show databases"
+
+# 交互式
+docker exec -it mr-hive-server beeline \
+  -u "jdbc:hive2://localhost:10000/default;auth=noSasl" -n root
+
+# 跑脚本（容器内已把 ./sql 挂到 /sql）
+docker exec -i mr-hive-server beeline \
+  -u "jdbc:hive2://localhost:10000/default;auth=noSasl" -n root \
+  -f /sql/01_schema.hql
+```
+
+宿主机装了 Hive 客户端的话也能直连映射出来的端口：
+
+```bash
+beeline -u "jdbc:hive2://127.0.0.1:10000/dwd;auth=noSasl" -n root
+```
+
+### 7.4 Python（PyHive）
+
+```python
+from pyhive import hive
+
+conn = hive.Connection(
+    host="127.0.0.1",      # 容器内改成 hive-server
+    port=10000,
+    username="root",
+    auth="NOSASL",
+    database="dwd",
+)
+cur = conn.cursor()
+cur.execute("SELECT count(*) FROM dwd.fact_user_rating")
+print(cur.fetchone())
+cur.execute("SELECT title, release_year FROM dwd.dim_movie ORDER BY douban_score DESC LIMIT 5")
+for row in cur.fetchall():
+    print(row)
+```
+
+依赖：`pip install pyhive thrift`（走 NOSASL 不需要 sasl 包；用 Kerberos/LDAP 才需要 `pure-sasl`）。项目镜像里已经装好，最省事的写法是直接在容器里跑：
+
+```bash
+docker exec -it mr-api python -c "
+from common import hive
+print(hive.query('SELECT count(*) AS cnt FROM dwd.dim_movie'))
+"
+```
+
+两条实践提醒：Hive 没有真正的游标流式读取，`fetchall()` 大结果会全进内存，聚合尽量在 SQL 里做完；`hive.query_df()` 返回 pandas DataFrame，适合直接喂给推荐模型（`rec/features.py` 就是这么取数的）。
+
+### 7.5 JDBC
+
+```
+jdbc:hive2://127.0.0.1:10000/dwd;auth=noSasl
+```
+
+驱动：`hive-jdbc-2.3.0-standalone.jar`（与 HiveServer2 版本对齐，跨大版本容易 thrift 协议不兼容）。DBeaver / DataGrip 选 Apache Hive，主机填 `127.0.0.1`（远程走隧道）。
+
+### 7.6 看元数据本身
+
+```bash
+docker exec -it mr-hive-pg psql -U hive -d metastore -c '\dt'
+```
+
+会看到 `dbs`、`tbls`、`columns_v2`、`partitions` 这类元数据表。查表清单用 Hive 更直观：`show tables in dwd;`。
+
+### 7.7 库表清单
+
+四层结构：ODS 是外部表（TextFile），其余是内部表（ORC + SNAPPY）。
+
+| 库 | 表 | 粒度 / 用途 |
+|---|---|---|
+| `ods` | `ods_movie` | 影片原始，按 `dt` 分区，`subject_id/title/release_year/genres/douban_score/...` |
+| `ods` | `ods_movie_credit` | 演职员原始，`credit_type` = director / writer / actor |
+| `ods` | `ods_user_rating` | 用户评分原始，`user_hash` + `subject_id` + `rating`(1-5) |
+| `ods` | `ods_crawl_log` | 采集日志：URL、状态码、耗时、重试次数 |
+| `ods` | `stg_rec_result` / `stg_rec_similar` / `stg_eval_report` | Python 写出的 staging，接着被 03 脚本转进 ADS |
+| `dwd` | `dim_movie` | 清洗后影片维度（全量快照），数组字段已解析成 `ARRAY<STRING>` |
+| `dwd` | `dim_person` | 人员维度 |
+| `dwd` | `fact_movie_credit` | 影片-人员关系事实 |
+| `dwd` | `fact_user_rating` | 去重后评分事实 |
+| `dwd` | `dq_report` | 数据质量报告，每条规则一行，`status` 为 PASS/WARN/FAIL |
+| `dws` | `movie_stats` | 影片统计：`rating_cnt`、`avg_rating`、`bayes_score` |
+| `dws` | `user_profile` | 用户画像：`rating_cnt`、`avg_rating`、`top_genres`、`active_level` |
+| `ads` | `rec_result` | 个性化推荐，按 `dt` 分区，`user_id/subject_id/score/rank_no/reason/algo_ver` |
+| `ads` | `rec_similar` | 相似影片，按 `dt` 分区 |
+| `ads` | `rec_hot` | 热度榜，按 `dt` 分区 |
+| `ads` | `eval_report` | 离线评估：指标、基线、delta |
+
+常用查询：
+
+```sql
+-- 有哪些分区
+SHOW PARTITIONS ods.ods_movie;
+
+-- 各层规模
+SELECT 'ods' AS layer, count(*) FROM ods.ods_movie WHERE dt='2026-11-28'
+UNION ALL SELECT 'dwd_movie', count(*) FROM dwd.dim_movie
+UNION ALL SELECT 'dwd_rating', count(*) FROM dwd.fact_user_rating
+UNION ALL SELECT 'ads_rec', count(*) FROM ads.rec_result WHERE dt='2026-11-28';
+
+-- 数据质量：有没有 FAIL
+SELECT rule_name, total_cnt, bad_cnt, bad_rate, status
+FROM dwd.dq_report WHERE dt='2026-11-28' ORDER BY bad_rate DESC;
+
+-- 评分最多的真实用户（拿去调 /recommend）
+SELECT user_hash, count(*) AS c FROM dwd.fact_user_rating
+GROUP BY user_hash ORDER BY c DESC LIMIT 5;
+
+-- 热度 Top10
+SELECT m.title, s.bayes_score, s.rating_cnt
+FROM dws.movie_stats s JOIN dwd.dim_movie m ON m.subject_id = s.subject_id
+ORDER BY s.bayes_score DESC LIMIT 10;
+
+-- 某个用户的推荐结果
+SELECT r.rank_no, m.title, r.score, r.reason
+FROM ads.rec_result r JOIN dwd.dim_movie m ON m.subject_id = r.subject_id
+WHERE r.dt='2026-11-28' AND r.user_id='<user_hash>'
+ORDER BY r.rank_no LIMIT 10;
+```
+
+### 7.8 分区维护
+
+ODS / staging 是外部表，Hive **不会**自动发现新目录。每次新数据落地后必须挂分区，脚本已封装：
+
+```bash
+bash scripts/load_partitions.sh 2026-11-28
+```
+
+等价于对每个存在的目录执行：
+
+```sql
+ALTER TABLE ods.ods_movie ADD IF NOT EXISTS PARTITION (dt='2026-11-28')
+LOCATION '/warehouse/ods/movie/dt=2026-11-28';
+```
+
+手工加也行。备选方案 `MSCK REPAIR TABLE ods.ods_movie;` 对 `.../dt=日期/` 这种规范目录同样有效，适合一次补很多天，但不如 `ALTER` 可控（`MSCK` 遇到不规范目录会静默忽略）。
+
+### 7.9 应用侧怎么接 Hive
+
+容器内的连接由环境变量决定，`etl` / `recommender` 已在 compose 里注入：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HIVE_HOST` | `hive-server` | 容器名；宿主机跑脚本时改成 `127.0.0.1` |
+| `HIVE_PORT` | `10000` | |
+| `HIVE_AUTH` | `NOSASL` | 填 `NONE` 会被自动纠正为 `NOSASL` |
+| `HIVE_DATABASE` | `default` | |
+
+对应配置在 `conf/app/config.yaml` 的 `hive:` 段。`config.yaml` 是挂载进容器的，改它只需重启容器；改环境变量则要 `docker compose up -d <服务>`。
+
+代码入口 `app/common/hive.py` 提供 `query / query_df / execute / execute_script`。`execute_script` 会做引号与注释感知的 SQL 切分 —— Hive 2.3 的 JDBC 不支持一次执行多条语句，这个坑已经处理过了。
+
+---
+
+## 8 远程访问与安全边界
+
+只有 `8080` / `8000` 对外。要在本机浏览器里看 NameNode、Hive、MySQL，用 SSH 隧道把本地端口映射过去：
+
+```bash
+ssh -N \
+  -L 8080:127.0.0.1:8080 \
+  -L 8000:127.0.0.1:8000 \
+  -L 9870:127.0.0.1:9870 \
+  -L 9864:127.0.0.1:9864 \
+  -L 10000:127.0.0.1:10000 \
+  -L 10002:127.0.0.1:10002 \
+  -L 3306:127.0.0.1:3306 \
+  user@<服务器IP>
+```
+
+之后本地 `http://127.0.0.1:9870` 就是服务器上的 NameNode，PyHive 也能用 `127.0.0.1:10000` 直连。WebHDFS 需要同时映射 `9870` 与 `9864` —— 重定向目标是 DataNode。
+
+**不要**把 `9870`、`10000`、`3306` 的绑定从 `127.0.0.1` 改成 `0.0.0.0`：Hive 的 NOSASL 模式没有认证，暴露到公网等于把数仓交给所有人；HDFS 也关了权限检查（`dfs.permissions.enabled=false`）。
+
+生产对外开放只留 `8080` 更稳妥，`8000` 通过 Nginx 的 `/api/` 走。
+
+---
+
+## 9 部署验证
+
+### 9.1 一键自检
+
+```bash
+bash scripts/healthcheck.sh
+```
+
+期望 9 行全部 `[OK]`、结尾 `failures: 0`：
+
+| 检查 | 含义 |
+|---|---|
+| namenode-ui / datanode-ui | HDFS 两个组件 HTTP 可达 |
+| hive-ui | HiveServer2 Web UI（10002）可达 |
+| api-health | `/api/v1/health` 返回 200 |
+| web | 前端首页 200 |
+| hive-beeline | 能执行 `select 1` |
+| mysql / redis | 口令正确、服务在线 |
+| hdfs-write | 能在 HDFS 创建文件（验证写权限） |
+
+### 9.2 三条手工核对
+
+```bash
+# 1. 数据是真的（应是真实片名与年份，不是 test movie 之类占位）
+docker exec -i mr-hive-server beeline -u "jdbc:hive2://localhost:10000/default;auth=noSasl" -n root \
+  -e "SELECT subject_id, title, release_year, douban_score FROM dwd.dim_movie ORDER BY douban_score DESC LIMIT 5"
+
+# 2. 推荐结果数量（应远大于 0）
+docker exec -i mr-hive-server beeline -u "jdbc:hive2://localhost:10000/default;auth=noSasl" -n root \
+  -e "SELECT dt, count(*) FROM ads.rec_result GROUP BY dt"
+
+# 3. 接口可用
+curl -s "http://127.0.0.1:8000/api/v1/hot?size=3" | python3 -m json.tool
+curl -s "http://127.0.0.1:8000/api/v1/stats" | python3 -m json.tool
+```
+
+拿真实用户试个性化推荐：
+
+```bash
+# 取一个评分最多的 user_hash，替换下面的 <hash>
+curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=<hash>&size=5" | python3 -m json.tool
+```
+
+结果里 `reason` 出现 `cf` / `content` 说明个性化生效；全是 `cold` 说明该用户不在评分矩阵里。
+
+浏览器打开 `http://<服务器IP>:8080/`，应有真实海报与片单；API 文档在 `http://<服务器IP>:8000/docs`。
+
+---
+
+## 10 API 速查
+
+统一响应体：`{"code":0,"message":"ok","data":{...},"trace_id":"..."}`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/v1/health` | 组件健康（Hive/MySQL/Redis） |
-| GET | `/api/v1/hot?size=20` | 热门榜（贝叶斯加权） |
-| GET | `/api/v1/recommend?user_id=&size=&algo=&exclude_seen=` | 个性化推荐 |
-| GET | `/api/v1/movies/search?q=&genre=&year_from=&year_to=&min_score=&page=&size=` | 搜索筛选 |
-| GET | `/api/v1/movies/{subject_id}` | 详情（含相似推荐） |
-| GET | `/api/v1/movies/{subject_id}/similar?size=10` | 相似影片 |
-| POST | `/api/v1/auth/register` `/login` `/guest` | 注册/登录/游客 |
-| POST | `/api/v1/feedback` | 点击/收藏/评分（需 Bearer Token） |
-| GET | `/api/v1/stats` `/tasks` `/eval/latest` | 运行统计/任务台账/离线评估 |
-| GET | `/metrics` | Prometheus 指标 |
+| POST | `/api/v1/auth/register` | 注册，返回 JWT |
+| POST | `/api/v1/auth/login` | 登录 |
+| POST | `/api/v1/auth/guest` | 游客账号 |
+| GET | `/api/v1/auth/me` | 当前用户（需 Bearer） |
+| GET | `/api/v1/recommend?user_id=&size=&algo=` | 推荐，`algo` 可选 `hybrid/cf/content/hot` |
+| GET | `/api/v1/movies/search?q=&genre=&year_from=&year_to=&page=&size=` | 搜索 |
+| GET | `/api/v1/movies/{subject_id}` | 详情（含相似 6 条） |
+| GET | `/api/v1/movies/{subject_id}/similar?size=` | 相似影片 |
+| GET | `/api/v1/hot?size=` | 热度榜 |
+| POST | `/api/v1/feedback` | 收藏/评分（需 Bearer） |
+| GET | `/api/v1/stats` · `/tasks` · `/eval/latest` | 运维观测 |
+| GET | `/api/v1/health` | 组件健康（MySQL / Redis / Hive） |
+| GET | `/metrics` | Prometheus 指标（经 Nginx 暴露） |
 
 ```bash
-# 注册 → 登录 → 反馈 → 推荐
-curl -s -X POST http://127.0.0.1:8000/api/v1/auth/register \
-  -H 'Content-Type: application/json' -d '{"username":"alice","password":"secret123"}'
-TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
-  -H 'Content-Type: application/json' -d '{"username":"alice","password":"secret123"}' | jq -r '.data.token')
-UID_=$(curl -s http://127.0.0.1:8000/api/v1/auth/me -H "Authorization: Bearer $TOKEN" | jq -r '.data.user_id')
-curl -s -X POST http://127.0.0.1:8000/api/v1/feedback -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d "{\"user_id\":\"$UID_\",\"subject_id\":\"862\",\"action\":\"favorite\",\"value\":1}"
-curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID_&size=10" | jq '.data.items[].title'
+TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/v1/auth/guest | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['token'])")
+UID=$(curl -s http://127.0.0.1:8000/api/v1/auth/me -H "Authorization: Bearer $TOKEN" | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['user_id'])")
+curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -m json.tool
 ```
-
-`reason` 取值：`cf` / `content` / `hot` / `cold`。降级链路：Redis → MySQL 快照 → Hive 兜底。
 
 ---
 
-## 11. 日常运维
+## 11 数据更新
+
+| 方式 | 命令 | 说明 |
+|---|---|---|
+| 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制 |
+| 手动全链路 | `bash scripts/fetch_data.sh "" both` | 参数 `<dt> <source>`，source = `movielens/tmdb/both` |
+| 只重跑某阶段 | `bash scripts/rerun.sh etl 2026-11-28` | 阶段：`fetch / etl / rec / ads / cache` |
+| 外部 cron 托管 | `bash scripts/pipeline_daily.sh` | 挂分区 → ETL → 推荐 → 预热，日志写 `logs/pipeline_<dt>.log` |
+
+`.env` 里切换数据源：
+
+| `DATA_SOURCE` | 需要 Key | 得到什么 |
+|---|---|---|
+| `movielens`（默认） | 否 | 真实评分矩阵 + 影片元数据，直接可用 |
+| `tmdb` | 是 | 实时榜单、海报、多语言简介 |
+| `both` | 是 | TMDB 元数据 + MovieLens 评分，推荐效果最好 |
+| `crawler` | 否 | 走豆瓣页面（受 robots.txt 约束，限速 1 请求/3 秒） |
+
+换更大的数据集：`MOVIELENS_URL` 改为 `https://files.grouplens.org/datasets/movielens/ml-25m.zip`（约 250 MB，2500 万条评分），同时把 `MOVIELENS_MIN_RATINGS` 从 20 调到 50~100，否则内存吃不住。
+
+改完 `.env` 或 `config.yaml` 后让容器重新读取：
+
+```bash
+docker compose up -d crawler      # 或 api / etl 等受影响的服务
+```
+
+---
+
+## 12 日常运维
 
 ```bash
 docker compose ps                          # 状态
-docker compose logs -f api hive-server     # 日志
-docker compose restart hive-server         # 单服务重启
-docker compose down                        # 停止（保留数据）
-bash scripts/healthcheck.sh                # 全栈自检
-bash scripts/backup.sh                     # 备份 PG + MySQL 到 data/exports/backup/<日期>
-bash scripts/pipeline_daily.sh             # 手动跑一次日流水线
-docker stats --no-stream                   # 资源占用（稳态约 6~8 GB）
+docker compose logs -f --tail=200 api      # 日志（api/crawler/etl/rec 分别看）
+docker compose stop                        # 停容器，保留数据卷
+docker compose down                        # 删容器与网络，保留数据卷
+docker compose down -v                     # 连数据卷一起删（HDFS/MySQL 数据全没，慎用）
 ```
 
-扩容方向：内存不足时下调 `DN_MEM`/`HS2_MEM`；HDFS 吃紧把 `dn_data` 卷迁到大盘；查询变慢可按 `user_hash` 对 `fact_user_rating` 分桶。
+| 任务 | 操作 |
+|---|---|
+| 改代码后重启 | 源码部署：`docker compose up -d --build api crawler`；镜像部署：换 tag 后 `pull` + `up -d` |
+| 改推荐参数 | 改 `conf/app/config.yaml` 的 `rec:` 段 → `bash scripts/rerun.sh rec` |
+| 改内存上限 | 改 `.env` 的 `*_MEM` → `docker compose up -d`（会重建受影响容器） |
+| 备份 | `bash scripts/backup.sh`，输出到 `data/exports/backup/<dt>/`（Metastore、MySQL、HDFS 元数据，保留 7 天） |
+| 磁盘清理 | `docker image prune -f`；HDFS 历史分区 `hdfs dfs -rm -r -skipTrash /warehouse/ods/movie/dt=<旧日期>` |
+| 时区不对 | 全容器 `TZ=Asia/Shanghai`，改 `.env` 后重建 |
 
----
-
-## 12. 测试与 CI
+`make` 快捷命令（源码部署场景）：
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r app/requirements.txt -r app/requirements-dev.txt
-PYTHONPATH=app pytest -q tests
+make init      # 生成 .env
+make build     # 构建 app + web 镜像
+make up        # 启动
+make up-build  # 构建并启动
+make data      # 拉数据跑流水线
+make health    # 自检
+make backup    # 备份
+make test      # 单元测试
 ```
-
-| 工作流 | 触发 | 内容 |
-|---|---|---|
-| `ci.yml` | push / PR | `compileall`、单元测试、`docker compose config` 校验 |
-| `publish.yml` | push main / tag / PR | 构建并推送 `movie-rec-app`、`movie-rec-web` 到 GHCR（PR 只构建不推） |
 
 ---
 
-## 13. 常见问题
+## 13 排错
 
 | 现象 | 原因与处理 |
 |---|---|
-| `services[x].mem_limit invalid size: ''` + 几十行 `variable is not set` | **没有 `.env` 就直接 `docker compose up`**。compose 不会 fail fast，而是把变量当空串再报错。先 `cp .env.example .env` |
-| `permission denied ... unix:///var/run/docker.sock` | 当前用户不在 `docker` 组：`sudo usermod -aG docker $USER` 后**必须 `wsl --shutdown`（WSL）或重新登录（Linux）** 才生效 |
-| WSL 里 DataNode 起不来、HDFS 写入报权限错 | 项目放在了 `/mnt/c` 上。HDFS/PG/MySQL 数据卷必须落 ext4：`cp -a /mnt/c/.../movie-rec ~/movie-rec` 后再跑 |
-| `fetch_data.sh` 报 `未配置 TMDB_API_KEY` | `DATA_SOURCE=movielens` 即可无需 Key；要用 TMDB 需在 `.env` 填 Key 并 `docker compose up -d crawler` 使其生效 |
-| TMDB 401 | Key 无效或复制带了空格；v3 Key 与 v4 Token 都支持，但不要混用 |
-| MovieLens 下载失败 | 内网环境可手动下载 `ml-latest-small.zip` 放到 `data/movielens/`，脚本会自动解压 |
-| 推荐全是 `cold` | 该用户评分 <5 条。用第 8.4 节的方法换一个真实活跃 `user_hash`，或先通过 `/feedback` 产生行为再跑 `rec.train` |
-| 海报显示占位图 | 用了纯 MovieLens 数据（无海报字段）。切到 `DATA_SOURCE=both` 并配 TMDB Key 即可 |
-| Hive 一直 unhealthy | 首次需 2~3 分钟；确认内存 ≥8G；`docker compose logs hive-metastore hive-server` |
-| GHCR 拉取 401 | `docker login ghcr.io`，PAT 需 `read:packages`；或把 Package 设为 public |
-| 端口冲突 | 改 `.env` 的 `WEB_PORT`/`API_PORT`，`docker compose up -d` |
-| 想清空重来 | `docker compose down -v`（**会删所有数据**）后重跑 `quickstart.sh` |
+| `docker compose up` 刷几十行 `variable is not set`，最后 `'services[datanode].mem_limit' invalid size: ''` | 没有 `.env`。compose 把未定义变量当空串塞进 `mem_limit`。先 `cp .env.example .env` |
+| `permission denied ... /var/run/docker.sock` | 当前用户不在 `docker` 组：`sudo usermod -aG docker $USER`，然后**重新登录** |
+| `mr-datanode` 反复重启 | 数据卷所在文件系统不支持（NFS / 网络盘 / NTFS 挂载）。项目目录必须在本地 ext4 / xfs 上 |
+| `mr-hive-server` 长时间 unhealthy | 首次启动 Metastore 建 schema 需 2~3 分钟，属正常；超过 10 分钟看 `docker compose logs hive-metastore` |
+| beeline 报 `TSocket read 0 bytes` | 连接串漏了 `;auth=noSasl`，卡在 SASL 握手 |
+| `SELECT` 查不到刚灌的数据 | 没挂分区：`bash scripts/load_partitions.sh <dt>`，再 `SHOW PARTITIONS ods.ods_movie` 确认 |
+| `/api/v1/recommend` 返回 50302 | 推荐结果没生成：`bash scripts/fetch_data.sh` 或 `scripts/rerun.sh rec <dt>` |
+| 推荐全是 `reason=cold` | 该用户不在评分矩阵里。换成 `dwd.fact_user_rating` 中真实存在的 `user_hash` |
+| 前端能开但列表空 | `/api/v1/health` 看 MySQL / Redis 是否 down；再看 `docker compose logs api` |
+| `fetch_data.sh` 报 `未配置 TMDB_API_KEY` | `source=tmdb` 但没填 Key。改用 `movielens`，或填 Key 后重启 crawler |
+| 拉镜像 401 unauthorized | GHCR 私有包：`docker login ghcr.io`，或把包可见性改 public |
+| 构建时 `libgomp.so.1 not found` | 换了自定义基础镜像，缺 `libgomp1` |
+| 改了口令但服务连不上 | MySQL / Redis 口令**仅首次创建数据卷时生效**。要改需 `docker compose down -v` 重建（数据会丢） |
 
 ---
 
-## 14. 数据许可与合规
+## 14 数据来源与许可
 
-- **TMDB**：使用其 API 与图片需遵守 [TMDB Terms of Use](https://www.themoviedb.org/documentation/api/terms-of-use)，页脚保留 "This product uses the TMDB API but is not endorsed or certified by TMDB." 署名。
-- **MovieLens**：GroupLens 研究许可，仅用于学习/研究，不得商用或再分发原始评分数据。
-- **抓取模块**：默认启用 `robots.txt` 校验与 1 请求/3 秒限速，连续失败会熔断冷却；请勿在未获授权的情况下对目标站点提高频率。
-- 本项目代码采用 MIT 许可；数据版权归各数据源所有。
+| 源 | 条款 | 注意 |
+|---|---|---|
+| TMDB API | [TMDB Terms](https://www.themoviedb.org/documentation/api/terms-of-use) | 需保留 “This product uses the TMDB API but is not endorsed or certified by TMDB.” 声明；海报按 TMDB 规定使用 |
+| GroupLens MovieLens | [GroupLens 使用条款](https://grouplens.org/datasets/movielens/) | 仅限研究/教育用途，不得商用，不得尝试反匿名化用户 |
+| 豆瓣页面 | 站点服务条款 + robots.txt | 项目默认 `respect_robots: true`、限速 1 请求/3 秒；商用请自行取得授权 |
+
+仓库内**不包含**任何影片数据、评分数据或虚构样例数据。所有数据在部署时从上述来源实时拉取，`data/`、`logs/` 已在 `.gitignore` 中。
+
+`docs/01-需求文档.md`、`docs/02-部署文档.md` 是立项期的设计与部署规划，作为设计依据保留。实现上数据源已从“单一豆瓣爬虫”扩展为 TMDB / MovieLens / 爬虫三路，**以本 README 为准**；存储设计、字段定义、推荐公式、端口规划等章节仍然有效。
+
+---
+
+## 附录 A 配置项总表
+
+### A.1 必须修改（`.env`）
+
+| 变量 | 生成方式 | 备注 |
+|---|---|---|
+| `MYSQL_ROOT_PASSWORD` | `openssl rand -hex 16` | 首次启动后不可改 |
+| `MYSQL_PASSWORD` | `openssl rand -hex 16` | 同上 |
+| `REDIS_PASSWORD` | `openssl rand -hex 16` | |
+| `JWT_SECRET` | `openssl rand -hex 32` | 建议 ≥ 32 字符 |
+| `USER_HASH_SALT` | `openssl rand -hex 16` | 上线后不可更换 |
+
+`scripts/deploy.sh` 会自动生成这 5 项；`scripts/quickstart.sh` 只生成模板，需要手工改。
+
+### A.2 按需调整
+
+| 变量 | 默认 | 何时改 |
+|---|---|---|
+| `WEB_PORT` / `API_PORT` | 8080 / 8000 | 端口冲突，或只想对外暴露 8080 |
+| `DATA_SOURCE` | movielens | 要实时榜单/海报就换 `both`（需 Key） |
+| `TMDB_API_KEY` | 空 | 用 TMDB 时必填 |
+| `MOVIELENS_URL` | ml-latest-small | 换 `ml-25m.zip` 得更大评分矩阵 |
+| `MOVIELENS_MIN_RATINGS` | 20 | 内存紧张时调到 50~100 |
+| `APP_IMAGE` / `WEB_IMAGE` | 本地 tag | GHCR 部署时必须是 `ghcr.io/<owner>/movie-rec-{app,web}:<tag>` |
+| `TZ` | Asia/Shanghai | |
+| `NN_MEM` `DN_MEM` `HS2_MEM` `MS_MEM` `PG_MEM` `MYSQL_MEM` `REDIS_MEM` `API_MEM` `JOB_MEM` | 1.5g / 2g / 2.5g / 768m / 512m / 1g / 512m / 768m / 1g | 8 GB 机器整体按 0.6 比例下调，`HS2_MEM` 不低于 1.5g |
+| `CRAWL_QPS` / `CRAWL_MAX_PAGES` | 0.33 / 1200 | 仅抓取型数据源生效 |
+
+### A.3 配置文件
+
+| 文件 | 作用 |
+|---|---|
+| `conf/app/config.yaml` | 唯一参数源：采集限速、数据源、Hive 连接、推荐权重、API 缓存 TTL 与限流 |
+| `conf/hadoop.env` | HDFS 配置：`fs.defaultFS`、`dfs.replication=1`、关闭权限检查、开启 WebHDFS |
+| `web/default.conf` | 前端静态资源 + `/api/` 反代到 `api:8000` |
+| `sql/01_schema.hql` | 建库建表（4 库 18 表） |
+| `sql/02_etl.hql` | ODS → DWD/DWS 清洗建模 |
+| `sql/03_ads_load.hql` | staging → ADS 装载 |
+| `sql/mysql/init.sql` | 业务库建表（账号、行为、快照、任务、评估） |
+
+---
+
+## 附录 B 目录结构
+
+```
+movie-rec/
+├── docker-compose.yml          12 个服务（10 常驻 + 2 jobs）
+├── .env.example                源码部署变量模板
+├── .env.ghcr.example           镜像部署变量模板（OWNER 占位）
+├── Makefile                    常用命令封装
+├── conf/
+│   ├── app/config.yaml         唯一参数源
+│   └── hadoop.env              HDFS 配置
+├── sql/
+│   ├── 01_schema.hql           四层建表
+│   ├── 02_etl.hql              清洗建模
+│   ├── 03_ads_load.hql         ADS 装载
+│   └── mysql/init.sql          业务库
+├── app/
+│   ├── Dockerfile              构建上下文 = 仓库根
+│   ├── common/                 config schema hive webhdfs mysql redis security text tasks logging
+│   ├── datasource/             tmdb / movielens / sync
+│   ├── crawler/                parser / run / scheduler
+│   ├── etl/run.py              ETL 入口
+│   ├── rec/                    features / model / train / warm_cache
+│   └── api/                    main / routes / services / schemas / errors / metrics
+├── web/                        Nginx + 原生单页（无构建步骤）
+├── scripts/
+│   ├── quickstart.sh           方式一：构建 + 初始化 + 数据 + 自检
+│   ├── deploy.sh               方式二：GHCR 镜像一键部署
+│   ├── bootstrap.sh            起 HDFS/Hive、建表、起业务服务
+│   ├── fetch_data.sh           拉真实数据 + ETL + 训练 + 预热
+│   ├── load_partitions.sh      挂 dt 分区
+│   ├── rerun.sh                按阶段重跑
+│   ├── pipeline_daily.sh       每日流水线（可交给外部 cron）
+│   ├── healthcheck.sh          9 项自检
+│   └── backup.sh               备份 Metastore / MySQL / HDFS 元数据
+├── tests/                      单元测试（数据源、解析、模型、SQL、安全）
+├── docs/                       需求/部署规划文档、architecture.svg
+└── .github/workflows/          ci.yml + publish.yml（GHCR 自动构建）
+```
+
+---
+
+## 需要帮助时
+
+- 部署卡住：先 `bash scripts/healthcheck.sh`，再看 [第 13 章](#13-排错)。
+- 数据查不到：先 `SHOW PARTITIONS`，九成是分区没挂。
+- 接口报错：`curl /api/v1/health` 看组件，`docker compose logs -f api` 看堆栈。

@@ -23,7 +23,8 @@ build:
 up:
 	docker compose up -d
 
-up-build:/n/tdocker compose up -d --build
+up-build:
+	docker compose up -d --build
 
 down:
 	docker compose down

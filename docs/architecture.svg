@@ -1,36 +1,133 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="300" viewBox="0 0 960 300">
-  <rect width="960" height="300" fill="#0b0e16"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="800" viewBox="0 0 1000 800" role="img" aria-label="MovieRec 单机部署架构">
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f5c451"/><stop offset="1" stop-color="#e0763d"/>
-    </linearGradient>
-    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
-      <path d="M0,0 L0,6 L8,3 z" fill="#f5c451"/>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="8" refY="3.2" orient="auto">
+      <path d="M0,0 L0,6.4 L8,3.2 z" fill="#475569"/>
+    </marker>
+    <marker id="ar-dash" markerWidth="9" markerHeight="9" refX="8" refY="3.2" orient="auto">
+      <path d="M0,0 L0,6.4 L8,3.2 z" fill="#94a3b8"/>
+    </marker>
+    <marker id="ar-start" markerWidth="9" markerHeight="9" refX="0.5" refY="3.2" orient="auto">
+      <path d="M8,0 L8,6.4 L0,3.2 z" fill="#475569"/>
     </marker>
   </defs>
-  <text x="28" y="42" fill="#f5c451" font-size="14" font-family="sans-serif" letter-spacing="3">MOVIEREC ARCHITECTURE</text>
-  <g font-family="sans-serif" font-size="13" fill="#eef1f7">
-    <g fill="#171d2c" stroke="#2a3245">
-      <rect x="28" y="80" width="150" height="70" rx="12"/>
-      <rect x="222" y="80" width="150" height="70" rx="12"/>
-      <rect x="416" y="80" width="150" height="70" rx="12"/>
-      <rect x="610" y="80" width="150" height="70" rx="12"/>
-      <rect x="804" y="80" width="128" height="70" rx="12"/>
-      <rect x="222" y="200" width="150" height="60" rx="12"/>
-      <rect x="416" y="200" width="150" height="60" rx="12"/>
-      <rect x="610" y="200" width="150" height="60" rx="12"/>
-    </g>
-    <text x="52" y="112">限速爬虫</text><text x="52" y="132" fill="#94a0b8">crawler</text>
-    <text x="246" y="112">HDFS ODS</text><text x="246" y="132" fill="#94a0b8">Hadoop 3.2.1</text>
-    <text x="440" y="112">DWD / DWS</text><text x="440" y="132" fill="#94a0b8">Hive 2.3.0 ETL</text>
-    <text x="634" y="112">ADS 推荐结果</text><text x="634" y="132" fill="#94a0b8">ItemCF + 内容</text>
-    <text x="822" y="112">Web 8080</text><text x="822" y="132" fill="#94a0b8">Nginx SPA</text>
-    <text x="246" y="226">MySQL 8</text><text x="246" y="246" fill="#94a0b8">快照 / 行为</text>
-    <text x="440" y="226">Redis 7.2</text><text x="440" y="246" fill="#94a0b8">缓存 / 限流</text>
-    <text x="634" y="226">FastAPI 8000</text><text x="634" y="246" fill="#94a0b8">三级降级</text>
+
+  <rect width="1000" height="800" fill="#ffffff"/>
+
+  <text x="40" y="48" fill="#0f172a" font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif" font-size="21" font-weight="700">MovieRec 单机部署架构</text>
+  <text x="40" y="72" fill="#64748b" font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif" font-size="12">Linux 单主机 · Docker Compose · 12 个容器 · bridge 网络 movie-net (172.28.0.0/16)</text>
+
+  <!-- 行标签 -->
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif" font-size="12" font-weight="600" fill="#334155" text-anchor="end">
+    <text x="104" y="147">外部数据源</text>
+    <text x="104" y="273">数据采集</text>
+    <text x="104" y="426">大数据层</text>
+    <text x="104" y="577">在线存储</text>
+    <text x="104" y="703">接入层</text>
   </g>
-  <g stroke="url(#g)" stroke-width="2" fill="none" marker-end="url(#arrow)">
-    <path d="M178,115 H218"/><path d="M372,115 H412"/><path d="M566,115 H606"/><path d="M760,115 H800"/>
-    <path d="M685,150 V196"/><path d="M610,230 H570"/><path d="M416,230 H376"/>
+
+  <!-- 第一行：数据源 -->
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif">
+    <rect x="130" y="100" width="250" height="86" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="148" y="130" font-size="13" font-weight="600" fill="#0f172a">TMDB API v3</text>
+    <text x="148" y="152" font-size="11" fill="#64748b">实时榜单 / 元数据 / 海报</text>
+    <text x="148" y="170" font-size="11" fill="#64748b">需 API Key（免费申请）</text>
+
+    <rect x="405" y="100" width="250" height="86" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="423" y="130" font-size="13" font-weight="600" fill="#0f172a">GroupLens MovieLens</text>
+    <text x="423" y="152" font-size="11" fill="#64748b">真实 user-item-rating 矩阵</text>
+    <text x="423" y="170" font-size="11" fill="#64748b">links.csv 的 tmdbId 作对齐键</text>
+
+    <rect x="680" y="100" width="250" height="86" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-dasharray="4 3"/>
+    <text x="698" y="130" font-size="13" font-weight="600" fill="#475569">豆瓣页面（可选）</text>
+    <text x="698" y="152" font-size="11" fill="#94a3b8">DATA_SOURCE=crawler 才启用</text>
+    <text x="698" y="170" font-size="11" fill="#94a3b8">遵守 robots.txt，限速 1 请求/3 秒</text>
+  </g>
+
+  <!-- 第二行：采集 -->
+  <rect x="130" y="226" width="800" height="86" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif">
+    <text x="150" y="256" font-size="13" font-weight="600" fill="#0f172a">datasource.sync / crawler.run　—　容器 mr-crawler（常驻，每日 03:30 触发）</text>
+    <text x="150" y="278" font-size="11" fill="#475569">归一化后写成 TSV（字段顺序见 app/common/schema.py）→ ./data/raw/dt=YYYY-MM-DD/ → WebHDFS 上传</text>
+    <text x="150" y="296" font-size="11" fill="#64748b">同一份输出契约供 TMDB / MovieLens / 爬虫三路共用，下游 ETL 不做数据源代码分支</text>
+  </g>
+
+  <!-- 第三行：HDFS + Hive -->
+  <rect x="112" y="352" width="818" height="140" rx="12" fill="#f0fdf4" stroke="#bbf7d0"/>
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif">
+    <rect x="130" y="364" width="370" height="116" rx="9" fill="#ffffff" stroke="#86efac"/>
+    <text x="148" y="392" font-size="13" font-weight="600" fill="#0f172a">HDFS　Hadoop 3.2.1</text>
+    <text x="148" y="414" font-size="11" fill="#475569">namenode:9000（RPC）· datanode:9864</text>
+    <text x="148" y="432" font-size="11" fill="#475569">WebHDFS 9870：先 307，再写 DataNode</text>
+    <text x="148" y="450" font-size="11" fill="#475569">/warehouse/ods|staging/&lt;表&gt;/dt=…</text>
+    <text x="148" y="468" font-size="11" fill="#64748b">副本数 1，dfs.permissions.enabled=false</text>
+
+    <rect x="560" y="364" width="350" height="116" rx="9" fill="#ffffff" stroke="#86efac"/>
+    <text x="578" y="392" font-size="13" font-weight="600" fill="#0f172a">Hive 2.3.0　单机本地模式</text>
+    <text x="578" y="414" font-size="11" fill="#475569">hive-server:10000（HS2）· UI 10002</text>
+    <text x="578" y="432" font-size="11" fill="#475569">metastore:9083 + PostgreSQL:5432</text>
+    <text x="578" y="450" font-size="11" fill="#475569">ODS → DWD → DWS → ADS，ORC + SNAPPY</text>
+    <text x="578" y="468" font-size="11" fill="#64748b">无 YARN / Spark，local.auto=true</text>
+  </g>
+
+  <!-- 第四行：在线存储 -->
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif">
+    <rect x="130" y="530" width="370" height="86" rx="10" fill="#fff7ed" stroke="#fed7aa"/>
+    <text x="148" y="560" font-size="13" font-weight="600" fill="#0f172a">MySQL 8.0</text>
+    <text x="148" y="582" font-size="11" fill="#475569">movie_snapshot / rec_result / app_user</text>
+    <text x="148" y="600" font-size="11" fill="#64748b">推荐结果快照，接口的第二级数据源</text>
+
+    <rect x="540" y="530" width="380" height="86" rx="10" fill="#fff7ed" stroke="#fed7aa"/>
+    <text x="558" y="560" font-size="13" font-weight="600" fill="#0f172a">Redis 7.2</text>
+    <text x="558" y="582" font-size="11" fill="#475569">rec:user:&lt;id&gt; / rec:hot / rec:seen:&lt;id&gt;</text>
+    <text x="558" y="600" font-size="11" fill="#64748b">warm_cache 预热，TTL 6 小时</text>
+  </g>
+
+  <!-- 第五行：接入层 -->
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif">
+    <rect x="130" y="656" width="300" height="86" rx="10" fill="#f0f9ff" stroke="#bae6fd"/>
+    <text x="148" y="686" font-size="13" font-weight="600" fill="#0f172a">FastAPI　:8000</text>
+    <text x="148" y="708" font-size="11" fill="#475569">/api/v1/*　Redis → 快照 → 热度榜</text>
+    <text x="148" y="726" font-size="11" fill="#64748b">uvicorn 2 worker，JWT + 限流</text>
+
+    <rect x="460" y="656" width="240" height="86" rx="10" fill="#f0f9ff" stroke="#bae6fd"/>
+    <text x="478" y="686" font-size="13" font-weight="600" fill="#0f172a">Nginx　:8080</text>
+    <text x="478" y="708" font-size="11" fill="#475569">静态 SPA + /api/ 反代</text>
+    <text x="478" y="726" font-size="11" fill="#64748b">web 容器</text>
+
+    <rect x="730" y="656" width="200" height="86" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+    <text x="748" y="686" font-size="13" font-weight="600" fill="#0f172a">浏览器 / 调用方</text>
+    <text x="748" y="708" font-size="11" fill="#475569">http://主机:8080/</text>
+    <text x="748" y="726" font-size="11" fill="#64748b">/docs 看 OpenAPI</text>
+  </g>
+
+  <!-- 数据源 → 采集 -->
+  <g fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#ar)">
+    <path d="M255,186 L312,222"/>
+    <path d="M530,186 L482,222"/>
+    <path d="M330,312 L330,360"/>
+    <path d="M504,422 L556,422" marker-start="url(#ar-start)"/>
+    <path d="M600,480 L600,504 L315,504 L315,526"/>
+    <path d="M700,480 L700,526"/>
+    <path d="M250,616 L250,652"/>
+    <path d="M820,616 L820,634 L350,634 L350,652"/>
+    <path d="M430,699 L456,699"/>
+    <path d="M700,699 L726,699"/>
+  </g>
+  <g fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#ar-dash)">
+    <path d="M805,186 L660,222"/>
+  </g>
+
+  <!-- 连线标注 -->
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif" font-size="11" fill="#475569">
+    <text x="340" y="340">WebHDFS 写入</text>
+    <text x="330" y="521">rec.train 装载 ADS → 快照 / 缓存</text>
+    <text x="262" y="642">读快照</text>
+    <text x="560" y="628">读缓存</text>
+  </g>
+
+  <!-- 说明 -->
+  <g font-family="system-ui,'PingFang SC','Microsoft YaHei',sans-serif" font-size="11" fill="#64748b">
+    <text x="40" y="766">对外仅 8080 / 8000 绑定 0.0.0.0；HDFS、Hive、MySQL、Redis 全部绑定 127.0.0.1，远程访问走 SSH 隧道。</text>
+    <text x="40" y="786">mr-etl / mr-rec 属于 profile: jobs，按 dt 一次性执行；在线请求不经过 Hive，Hive 仅被离线任务读写并提供健康探测。</text>
   </g>
 </svg>
