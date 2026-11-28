@@ -1,5 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="7" fill="#16181a"/>
-  <text x="16" y="22" font-family="Helvetica,Arial,sans-serif" font-size="17" font-weight="700"
-        fill="#ffffff" text-anchor="middle">M</text>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2e9663"/>
+      <stop offset="1" stop-color="#155c3b"/>
+    </linearGradient>
+    <clipPath id="top"><rect x="5.5" y="7.5" width="21" height="6" rx="1.6"/></clipPath>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="url(#bg)"/>
+  <g transform="rotate(-9 16 10.5)">
+    <rect x="5.5" y="7.5" width="21" height="6" rx="1.6" fill="#ffffff"/>
+    <g clip-path="url(#top)" fill="#1d6b45">
+      <path d="M10.2 7.5 h3.4 L11 13.5 H7.6 Z"/>
+      <path d="M16.8 7.5 h3.4 l-2.6 6 h-3.4 Z"/>
+      <path d="M23.4 7.5 h3.2 l-2.6 6 h-3.2 Z"/>
+    </g>
+  </g>
+  <rect x="5.5" y="15.5" width="21" height="10" rx="2" fill="#ffffff"/>
+  <path d="M13.2 18 l6 2.5 -6 2.5 Z" fill="#1d6b45"/>
 </svg>

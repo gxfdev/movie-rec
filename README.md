@@ -5,6 +5,14 @@
 [![CI](https://github.com/gxfdev/movie-rec/actions/workflows/ci.yml/badge.svg)](https://github.com/gxfdev/movie-rec/actions/workflows/ci.yml)
 [![Publish images](https://github.com/gxfdev/movie-rec/actions/workflows/publish.yml/badge.svg)](https://github.com/gxfdev/movie-rec/actions/workflows/publish.yml)
 
+## 页面预览
+
+| 首页（豆瓣实时热榜 + 热门轮播） | 影片详情（评分 / 短评 / 相似推荐） | 发现（类型 / 年代 / 排序筛选） |
+|---|---|---|
+| ![首页](docs/screenshots/home.png) | ![详情页](docs/screenshots/detail.png) | ![发现页](docs/screenshots/discover.png) |
+
+部署教程直接看 **[3 部署前置](#3-部署前置) → [4 源码部署](#4-方式一源码部署) / [5 镜像部署](#5-方式二镜像部署)**，一条命令起全栈；数据实时更新配置见 [11.1](#111-热榜实时化15-分钟同步一次豆瓣)。
+
 > 这份 README 只解决两件事：
 >
 > 1. **在一台 Linux 主机上把整套服务跑起来**（两种方式，任选其一）。
