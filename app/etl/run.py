@@ -24,6 +24,7 @@ ODS_TABLES = (
     ("ods.ods_movie_credit", "/warehouse/ods/movie_credit"),
     ("ods.ods_user_rating", "/warehouse/ods/user_rating"),
     ("ods.ods_crawl_log", "/warehouse/ods/crawl_log"),
+    ("ods.ods_movie_chart", "/warehouse/ods/chart"),
 )
 
 STAGING_TABLES = (

@@ -93,10 +93,10 @@ flowchart LR
     direction TB
     H1["ODS 外部表<br/>/warehouse/ods/表名/dt=YYYY-MM-DD"]
     H2["DWD / DWS<br/>ORC + SNAPPY"]
-    H3["ADS<br/>rec_result / rec_similar / rec_hot"]
+    H3["ADS<br/>rec_result / rec_similar / rec_hot / chart_movie"]
   end
 
-  M1["MySQL 8<br/>movie_snapshot / rec_result"]
+  M1["MySQL 8<br/>movie_snapshot / rec_result / movie_chart"]
   R1["Redis 7.2<br/>rec:user:id / rec:hot"]
   A1["FastAPI<br/>/api/v1/*"]
 
@@ -277,7 +277,13 @@ docker compose up -d
 | 构建 app 镜像 | 3~6 分钟 | pip 装 scipy / scikit-learn 较慢 |
 | HDFS 就绪 | 30~60 秒 | `mr-datanode` 短暂 unhealthy |
 | Metastore 建 schema | 2~3 分钟 | `mr-hive-server` 一直 unhealthy，属正常 |
-| 建表 + 首轮数据 | 2~5 分钟 | 取决于 MovieLens 规模与 CPU |
+| 建表 | 2~3 分钟 | Hive 依次建 ODS/DWD/DWS/ADS 四层表 |
+| 首轮榜单采集 | 30 秒~1 分钟 | 8 个榜单约 33 次请求，直接入库 1000 部左右 |
+| 首轮短评采集 | 20~40 分钟 | 按评价人数取前 200 部，每部 2 页；边采边落盘，不必等它跑完 |
+| ETL + 训练 + 预热 | 3~8 分钟 | 取决于片库与用户规模 |
+
+> 采集没跑完也可以先用：`fetch_data.sh` 是采集完才串 ETL，想提前看到页面就另开一个终端
+> 执行 `bash scripts/rerun.sh etl $(date +%F)` 和 `rerun.sh rec`，卡片数据此时已经落盘。
 
 国内网络建议先给 Docker 配镜像加速，否则拉 bde2020 系列镜像会很慢。
 
@@ -747,7 +753,8 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=<hash>&size=5" | python3
 | GET | `/api/v1/movies/search?q=&genre=&year_from=&year_to=&sort=&page=&size=` | 搜索，`sort` 可选 `score/hot/new/rating` |
 | GET | `/api/v1/movies/{subject_id}` | 详情（含相似 6 条、真实短评 6 条） |
 | GET | `/api/v1/movies/{subject_id}/similar?size=` | 相似影片 |
-| GET | `/api/v1/hot?size=` | 热度榜 |
+| GET | `/api/v1/hot?size=` | 热度榜（贝叶斯加权，站点自身算法） |
+| GET | `/api/v1/chart?key=&size=` | **豆瓣实时榜单**，`key` 取 `movie_real_time_hotest` / `movie_weekly_best` / `movie_top250` / `movie_showing` / `movie_hot_gaia` |
 | GET | `/api/v1/genres?limit=` | 类型分布与片量 |
 | GET | `/api/v1/me/behaviors?limit=` | 我的评分/片单记录（需 Bearer） |
 | GET | `/img/{subject_id}` | 海报代理（服务端带豆瓣 Referer 取图并缓存） |
@@ -783,7 +790,7 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 | 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制。豆瓣源会跳过已采影片，**片库逐日累积**（进度记在 `data/state/douban_seen.txt`，删掉即重新开始） |
 | 手动全链路 | `bash scripts/fetch_data.sh` | 参数 `<dt> <source> <limit>`，默认豆瓣 |
 | 只重跑某阶段 | `bash scripts/rerun.sh etl 2026-11-28` | 阶段：`fetch / etl / rec / ads / cache` |
-| 补海报与长简介 | `docker compose run --rm --entrypoint python crawler -m datasource.backfill_intro --dt 2026-11-28` | 榜单卡片不带图，靠移动端 HTML 的 `og:image` 逐部补齐（1 部 1 次请求） |
+| 补长简介 | `docker compose run --rm --entrypoint python crawler -m datasource.backfill_intro --dt 2026-11-28` | 海报在榜单卡片里就有（见下），这个任务只补长简介；移动端 HTML 一个窗口约 240 页，超出会 403 |
 | 外部 cron 托管 | `bash scripts/pipeline_daily.sh` | 挂分区 → ETL → 推荐 → 预热，日志写 `logs/pipeline_<dt>.log` |
 
 `.env` 里切换数据源。**全部由代码直接抓取，没有一个需要你去申请账号**：
@@ -814,9 +821,15 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
    整个过程 20 秒，落盘后立刻能跑 ETL。
 2. **热门片抓短评**：按评价人数取前 `DOUBAN_DETAIL_LIMIT` 部，每部 2 页短评
    （约 100 条真实星级），这是协同过滤的原料。200 部约 400 次请求、40 分钟。
-3. **HTML 补全海报与长简介**：非 Top250 的榜单卡片**根本不带图**（`cover_url`/`pic`/`photos`
-   全空），而移动端 HTML 的 `<meta property="og:image">` 和 `<meta name="description">`
-   两样都有。用 `python -m datasource.backfill_intro` 逐部补，1 部 1 次请求。
+3. **海报直接来自榜单卡片，不必二次请求**：八个榜单的卡片结构并不统一，海报出现在
+   三个不同位置——Top250 / 一周口碑给 `cover_url` + `pic.large`；高分榜 / 经典榜 /
+   热门 / 热映 / 待映只给 `cover.url`；实时热门两处都有。采集端按
+   `cover_url → pic.large → pic.normal → cover.url → photos[0]` 依次取，一网打尽。
+   （早期版本只读前两种，导致非 Top250 进来的影片海报全空，页面上一大片灰块，
+   这是当时最大的观感问题，现已修正。）
+
+同一个榜单请求还会顺手产出 **榜单名次**（`ods.ods_movie_chart`）：首页的
+「实时热门 No.1」和右侧排名列表读的就是豆瓣当天的真实名次，不是按评分自己排的。
 
 实测配额（单出口 IP，2026-11）：
 
@@ -849,6 +862,27 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 | `DOUBAN_QPS` | `0.3` | 稳态速率。调高只会更快撞上窗口配额 |
 | `DOUBAN_COOLDOWN_SECONDS` | `180` | 命中 1309 后冷却多久再试 |
 | `DOUBAN_MAX_COOLDOWNS` | `100` | 榜单接口连续冷却多少次后放弃并降级 |
+
+**榜单链路（首页热榜的数据来源）**：
+
+```
+datasource.sync  →  /warehouse/ods/chart/dt=YYYY-MM-DD   (ods.ods_movie_chart)
+etl + ads_load   →  ads.chart_movie   (dt 分区，保留历史)
+rec.train        →  MySQL movie_chart (按 chart_key + subject_id 唯一)
+GET /api/v1/chart?key=movie_real_time_hotest  →  前端首屏
+```
+
+榜单是**每天增量**采集的，单个分区里只有当天新上榜的片子，所以 `rec.train` 会回看
+最近 45 天的分区、按 `(榜单, 影片)` 取最后一次采集到的名次，再整表覆盖 MySQL。
+`movie_chart` 为空时 `/chart` 返回空列表，前端自动退回按评价人数的热度榜，不会白屏。
+
+想立刻刷新首页榜单：
+
+```bash
+bash scripts/fetch_data.sh 2026-11-28 douban 2000   # 重采榜单（约 30 秒到 1 分钟）
+bash scripts/rerun.sh etl 2026-11-28
+bash scripts/rerun.sh rec 2026-11-28
+```
 
 换更大的数据集：`MOVIELENS_URL` 改为 `https://files.grouplens.org/datasets/movielens/ml-25m.zip`（约 250 MB，2500 万条评分），同时把 `MOVIELENS_MIN_RATINGS` 从 20 调到 50~100，否则内存吃不住。
 

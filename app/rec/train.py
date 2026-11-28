@@ -12,7 +12,7 @@ import os
 import tempfile
 import time
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -161,6 +161,70 @@ def write_reviews() -> int:
     mysql.execute(REVIEW_DDL)
     mysql.execute("TRUNCATE TABLE movie_review")
     sql = "INSERT INTO movie_review (subject_id, excerpt, useful_count, comment_time) VALUES (%s,%s,%s,%s)"
+    total = 0
+    for chunk in _chunks(payload, 500):
+        total += mysql.execute_many(sql, chunk)
+    return total
+
+
+CHART_DDL = """
+CREATE TABLE IF NOT EXISTS movie_chart (
+  chart_key  VARCHAR(48) NOT NULL,
+  chart_name VARCHAR(64) NOT NULL DEFAULT '',
+  rank_no    INT         NOT NULL DEFAULT 0,
+  subject_id VARCHAR(32) NOT NULL,
+  dt         DATE        NOT NULL,
+  created_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (chart_key, subject_id),
+  KEY idx_key_rank (chart_key, rank_no)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+CHART_SQL = """
+SELECT chart_key, chart_name, rank_no, subject_id FROM (
+  SELECT chart_key, chart_name, rank_no, subject_id,
+         ROW_NUMBER() OVER (PARTITION BY chart_key, subject_id ORDER BY crawl_time DESC) AS rn
+  FROM ads.chart_movie
+  WHERE dt >= '{start}' AND dt <= '{dt}'
+) t WHERE rn = 1
+"""
+
+
+def write_charts(dt: str, days: int = 45) -> int:
+    """把豆瓣榜单名次搬到 MySQL，首页「实时热榜」直接按名次渲染。
+
+    榜单是每日增量采集的，单看某一天的分区只有当天新进榜的片子，
+    所以要回看最近若干天、按 (榜单, 影片) 取最后一次采集的名次。
+    """
+    start = (date.fromisoformat(dt) - timedelta(days=days)).isoformat()
+    try:
+        rows = hive.query(CHART_SQL.format(start=start, dt=dt))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("榜单同步跳过：%s", exc)
+        return 0
+    if not rows:
+        return 0
+
+    payload = []
+    for row in rows:
+        subject_id = str(row.get("subject_id") or "").strip()
+        if not subject_id:
+            continue
+        payload.append(
+            (
+                str(row.get("chart_key") or "")[:48],
+                str(row.get("chart_name") or "")[:64],
+                int(row.get("rank_no") or 0),
+                subject_id,
+                dt,
+            )
+        )
+    mysql.execute(CHART_DDL)
+    mysql.execute("DELETE FROM movie_chart")
+    sql = (
+        "INSERT INTO movie_chart (chart_key, chart_name, rank_no, subject_id, dt) "
+        "VALUES (%s,%s,%s,%s,%s)"
+    )
     total = 0
     for chunk in _chunks(payload, 500):
         total += mysql.execute_many(sql, chunk)
@@ -528,6 +592,9 @@ def main() -> None:
 
             if not args.skip_ads:
                 write_staging_and_load(recs, similar, metrics, dt)
+
+            chart_rows = write_charts(dt)
+            logger.info("mysql charts=%s", chart_rows)
 
             task.set_rows(len(recs))
             logger.info("recommender done cost=%.1fs", time.time() - started)

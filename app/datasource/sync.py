@@ -26,7 +26,7 @@ from typing import Any, Callable
 
 from common.config import cfg, env, env_int, raw_dir, today_str
 from common.logging import get_logger, set_task
-from common.schema import CREDIT_FIELDS, MOVIE_FIELDS, RATING_FIELDS, SEPARATOR, _sanitize, write_tsv
+from common.schema import CHART_FIELDS, CREDIT_FIELDS, MOVIE_FIELDS, RATING_FIELDS, SEPARATOR, _sanitize, write_tsv
 from common.tasks import TaskRun, normalize_dt
 from common.webhdfs import WebHDFS
 from datasource import douban, movielens, tmdb
@@ -98,7 +98,7 @@ def _collect_douban(
     flush_every: int = 200,
     on_flush: Callable[[], None] | None = None,
     detail_limit: int = 200,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int]:
     """两段式采集。
 
     第一段只拉榜单卡片：一次请求 250 部，8 个榜单十来次请求就把一两千部片
@@ -125,21 +125,27 @@ def _collect_douban(
     pending_movies: list[dict[str, Any]] = []
     pending_credits: list[dict[str, Any]] = []
     pending_ratings: list[dict[str, Any]] = []
+    pending_charts: list[dict[str, Any]] = []
+    chart_count = 0
 
     def flush() -> None:
-        nonlocal movie_count, credit_count, rating_count
+        nonlocal movie_count, credit_count, rating_count, chart_count
         movie_count += len(pending_movies)
         credit_count += len(pending_credits)
         rating_count += len(pending_ratings)
+        chart_count += len(pending_charts)
         if appenders:
             appenders["movie"].write(pending_movies)
             appenders["movie_credit"].write(pending_credits)
             appenders["user_rating"].write(pending_ratings)
+            if "chart" in appenders:
+                appenders["chart"].write(pending_charts)
             for appender in appenders.values():
                 appender.flush()
         pending_movies.clear()
         pending_credits.clear()
         pending_ratings.clear()
+        pending_charts.clear()
         if on_flush:
             # 边采边传 HDFS：采集要跑一两个小时，中途就能开始跑 ETL
             try:
@@ -150,7 +156,7 @@ def _collect_douban(
     # ---------------- 第一段：榜单卡片 ----------------
     ranked: list[tuple[int, str]] = []
     try:
-        for collection_name, item in cards:
+        for collection_name, rank_no, item in cards:
             subject_id = str(item.get("id") or "").strip()
             try:
                 movie_row, credit_rows = douban.card_to_ods_rows(item, crawl_time)
@@ -159,13 +165,22 @@ def _collect_douban(
                 continue
             pending_movies.append(movie_row)
             pending_credits.extend(credit_rows)
+            pending_charts.append(
+                {
+                    "chart_key": collection_name,
+                    "chart_name": douban.COLLECTION_LABELS.get(collection_name, collection_name),
+                    "rank_no": rank_no,
+                    "subject_id": subject_id,
+                    "crawl_time": crawl_time,
+                }
+            )
             ranked.append((movie_row["score_count"] or 0, subject_id))
             if len(pending_movies) >= flush_every:
                 flush()
         flush()
         if skip_seen:
             douban.mark_seen([subject_id for _score, subject_id in ranked])
-        logger.info("豆瓣榜单卡片入库 %s 部（影人 %s 条）", movie_count, credit_count)
+        logger.info("豆瓣榜单卡片入库 %s 部（影人 %s 条，榜单名次 %s 条）", movie_count, credit_count, chart_count)
     except douban.DoubanRateLimited:
         flush()
         raise
@@ -173,7 +188,7 @@ def _collect_douban(
     # ---------------- 第二段：热门影片补详情 + 短评 ----------------
     if detail_limit <= 0:
         logger.info("detail_limit=0，跳过详情补全，仅保留榜单卡片数据")
-        return movie_count, credit_count, rating_count
+        return movie_count, credit_count, rating_count, chart_count
 
     ranked.sort(reverse=True)
     targets = [subject_id for _score, subject_id in ranked[:detail_limit]]
@@ -228,8 +243,7 @@ def _collect_douban(
 
     flush()
     logger.info("豆瓣采集完成：影片 %s 部、影人 %s 条、评分 %s 条", movie_count, credit_count, rating_count)
-    return movie_count, credit_count, rating_count
-    return movie_count, credit_count, rating_count
+    return movie_count, credit_count, rating_count, chart_count
 
 
 def _collect_tmdb(
@@ -310,6 +324,7 @@ def run(
     movies: list[dict[str, Any]] = []
     credits: list[dict[str, Any]] = []
     ratings: list[dict[str, Any]] = []
+    charts: list[dict[str, Any]] = []
 
     use_douban = source == "douban"
     use_movielens = source in ("movielens", "both")
@@ -322,6 +337,7 @@ def run(
         "movie": (target / f"movie_{run_id}.tsv", movies, MOVIE_FIELDS),
         "movie_credit": (target / f"movie_credit_{run_id}.tsv", credits, CREDIT_FIELDS),
         "user_rating": (target / f"user_rating_{run_id}.tsv", ratings, RATING_FIELDS),
+        "chart": (target / f"chart_{run_id}.tsv", charts, CHART_FIELDS),
     }
 
     appenders: dict[str, TsvAppender] = {}
@@ -359,7 +375,7 @@ def run(
                 for name, (path, _rows, fields) in files.items()
             }
             try:
-                movie_n, credit_n, rating_n = _collect_douban(
+                movie_n, credit_n, rating_n, chart_n = _collect_douban(
                     client,
                     limit=limit or env_int("DOUBAN_LIMIT", int(cfg("datasource.douban.limit", 1200))),
                     interest_pages=pages_n,
@@ -373,7 +389,12 @@ def run(
                         else env_int("DOUBAN_DETAIL_LIMIT", int(cfg("datasource.douban.detail_limit", 200)))
                     ),
                 )
-                counts = {"movie": movie_n, "movie_credit": credit_n, "user_rating": rating_n}
+                counts = {
+                    "movie": movie_n,
+                    "movie_credit": credit_n,
+                    "user_rating": rating_n,
+                    "chart": chart_n,
+                }
             except douban.DoubanRateLimited as exc:
                 logger.error("采集过程中被限流，已落盘部分数据：%s", exc)
                 counts = {name: ap.count for name, ap in appenders.items()}

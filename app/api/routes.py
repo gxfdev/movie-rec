@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from typing import Any
@@ -278,6 +279,16 @@ def similar_movies(
             "items": _rank(services.get_similar(subject_id, size), "content"),
         }
     )
+
+
+@router.get("/chart")
+def chart(
+    key: str = Query("movie_real_time_hotest", max_length=48, description="豆瓣榜单标识"),
+    size: int = Query(10, ge=1, le=50),
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-z0-9_]{1,48}", key):
+        raise APIError(40001, "榜单标识非法", 400)
+    return envelope(services.get_chart(key, size))
 
 
 @router.get("/hot")

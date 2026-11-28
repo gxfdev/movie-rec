@@ -78,8 +78,7 @@ ROW FORMAT DELIMITED FIELDS TERMINATED BY '\001'
 STORED AS TEXTFILE
 LOCATION '/warehouse/ods/user_rating';
 
-CREATE EXTERNAL TABLE IF NOT EXISTS ods.ods_crawl_log (
-  task_id     STRING,
+CREATE EXTERNAL TABLE IF NOT EXISTS ods.ods_crawl_log (  task_id     STRING,
   url         STRING,
   url_type    STRING,
   http_status INT,
@@ -94,6 +93,19 @@ PARTITIONED BY (dt STRING)
 ROW FORMAT DELIMITED FIELDS TERMINATED BY '\001'
 STORED AS TEXTFILE
 LOCATION '/warehouse/ods/crawl_log';
+
+CREATE EXTERNAL TABLE IF NOT EXISTS ods.ods_movie_chart (
+  chart_key  STRING COMMENT '豆瓣榜单标识，如 movie_weekly_best',
+  chart_name STRING COMMENT '榜单中文名',
+  rank_no    INT    COMMENT '榜内名次',
+  subject_id STRING COMMENT '影片ID',
+  crawl_time STRING COMMENT '采集时间'
+)
+COMMENT '豆瓣榜单名次原始采集'
+PARTITIONED BY (dt STRING)
+ROW FORMAT DELIMITED FIELDS TERMINATED BY '\001'
+STORED AS TEXTFILE
+LOCATION '/warehouse/ods/chart';
 
 -- ============================================================
 -- DWD 层：内部表 + ORC + Snappy，全量快照（每日 INSERT OVERWRITE）
@@ -238,6 +250,18 @@ CREATE TABLE IF NOT EXISTS ads.rec_hot (
   rank_no     INT
 )
 COMMENT '热度榜'
+PARTITIONED BY (dt STRING)
+STORED AS ORC
+TBLPROPERTIES ('orc.compress'='SNAPPY');
+
+CREATE TABLE IF NOT EXISTS ads.chart_movie (
+  chart_key  STRING,
+  chart_name STRING,
+  rank_no    INT,
+  subject_id STRING,
+  crawl_time STRING
+)
+COMMENT '豆瓣实时榜单（按日期分区，首页直接消费）'
 PARTITIONED BY (dt STRING)
 STORED AS ORC
 TBLPROPERTIES ('orc.compress'='SNAPPY');

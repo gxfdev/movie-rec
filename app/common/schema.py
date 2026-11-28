@@ -63,6 +63,15 @@ RATING_FIELDS = (
     "crawl_time",
 )
 
+# 榜单名次：豆瓣各个 collection 的实时排位，首页「热播排名」直接消费这张表。
+CHART_FIELDS = (
+    "chart_key",
+    "chart_name",
+    "rank_no",
+    "subject_id",
+    "crawl_time",
+)
+
 CRAWL_LOG_FIELDS = (
     "task_id",
     "url",
@@ -79,6 +88,7 @@ DATASETS: dict[str, Sequence[str]] = {
     "movie": MOVIE_FIELDS,
     "movie_credit": CREDIT_FIELDS,
     "user_rating": RATING_FIELDS,
+    "chart": CHART_FIELDS,
     "crawl_log": CRAWL_LOG_FIELDS,
 }
 

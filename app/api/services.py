@@ -208,6 +208,54 @@ def get_hot(limit: int = 20) -> list[dict[str, Any]]:
     return result
 
 
+CHART_KEYS = {
+    "movie_real_time_hotest": "实时热门",
+    "movie_weekly_best": "一周口碑榜",
+    "movie_top250": "豆瓣 Top250",
+    "movie_hot_gaia": "热门电影",
+    "movie_showing": "正在热映",
+    "movie_new": "新片榜",
+}
+
+
+def get_chart(chart_key: str, limit: int = 10) -> dict[str, Any]:
+    """豆瓣榜单实时名次。
+
+    数据链路是 采集 -> HDFS(ods_movie_chart) -> Hive(ads.chart_movie) ->
+    MySQL(movie_chart)，所以线上只读一张带主键的小表，名次就是豆瓣当天的名次。
+    榜单还没跑过时返回空列表，前端会退回按评分的热门榜，不会白屏。
+    """
+    try:
+        rows = mysql.query(
+            "SELECT chart_key, chart_name, rank_no, subject_id FROM movie_chart "
+            "WHERE chart_key=%s ORDER BY rank_no ASC LIMIT %s",
+            (chart_key, max(1, min(limit, 50))),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("chart query failed key=%s: %s", chart_key, exc)
+        return {"chart_key": chart_key, "chart_name": CHART_KEYS.get(chart_key, ""), "items": []}
+
+    if not rows:
+        return {"chart_key": chart_key, "chart_name": CHART_KEYS.get(chart_key, ""), "items": []}
+
+    movies = get_movies_batch([str(row["subject_id"]) for row in rows])
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        subject_id = str(row["subject_id"])
+        movie = movies.get(subject_id)
+        if not movie:
+            continue
+        rank = safe_int(row.get("rank_no"), len(items) + 1) or len(items) + 1
+        items.append(movie_to_item(movie, rank, (movie.get("rating") or 0.0) / 10.0, "chart"))
+    items.sort(key=lambda item: item["rank"])
+
+    return {
+        "chart_key": chart_key,
+        "chart_name": str(rows[0].get("chart_name") or CHART_KEYS.get(chart_key, "")),
+        "items": items,
+    }
+
+
 def get_user_recs(user_id: str) -> dict[str, Any] | None:
     payload = get_json(f"rec:u:{user_id}")
     if isinstance(payload, dict):

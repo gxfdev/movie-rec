@@ -116,3 +116,15 @@ CREATE TABLE IF NOT EXISTS movie_review (
   PRIMARY KEY (id),
   KEY idx_subject (subject_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 豆瓣实时榜单名次（ADS 层 chart_movie 同步而来，首页热榜直接读这张表）
+CREATE TABLE IF NOT EXISTS movie_chart (
+  chart_key  VARCHAR(48) NOT NULL,
+  chart_name VARCHAR(64) NOT NULL DEFAULT '',
+  rank_no    INT         NOT NULL DEFAULT 0,
+  subject_id VARCHAR(32) NOT NULL,
+  dt         DATE        NOT NULL,
+  created_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (chart_key, subject_id),
+  KEY idx_key_rank (chart_key, rank_no)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

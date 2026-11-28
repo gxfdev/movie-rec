@@ -22,3 +22,15 @@ WHERE rank_no <= 200;
 INSERT OVERWRITE TABLE ads.eval_report
 SELECT '${dt}', algo_ver, metric, metric_value, baseline_value, delta
 FROM ods.stg_eval_report WHERE dt = '${dt}';
+
+-- 豆瓣榜单名次：同一部片可能同时出现在多个榜里，按 (榜单, 影片) 取最新一次采集。
+INSERT OVERWRITE TABLE ads.chart_movie PARTITION (dt='${dt}')
+SELECT chart_key, chart_name, rank_no, subject_id, crawl_time
+FROM (
+  SELECT chart_key, chart_name, rank_no, subject_id, crawl_time,
+         row_number() OVER (PARTITION BY chart_key, subject_id ORDER BY crawl_time DESC) AS rn
+  FROM ods.ods_movie_chart
+  WHERE dt = '${dt}'
+    AND subject_id IS NOT NULL AND trim(subject_id) <> ''
+) t
+WHERE rn = 1;

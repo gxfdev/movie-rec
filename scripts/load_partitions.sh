@@ -10,13 +10,14 @@ declare -A TBL=(
   [movie_credit]=ods.ods_movie_credit
   [user_rating]=ods.ods_user_rating
   [crawl_log]=ods.ods_crawl_log
+  [chart]=ods.ods_movie_chart
   [rec_result]=ods.stg_rec_result
   [rec_similar]=ods.stg_rec_similar
   [eval_report]=ods.stg_eval_report
 )
 
 SQL=""
-for dir in movie movie_credit user_rating crawl_log rec_result rec_similar eval_report; do
+for dir in movie movie_credit user_rating crawl_log chart rec_result rec_similar eval_report; do
   case "$dir" in
     rec_result|rec_similar|eval_report) base="/warehouse/staging/$dir" ;;
     *) base="/warehouse/ods/$dir" ;;

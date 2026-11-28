@@ -220,26 +220,85 @@ img { display: block; }
 .btn-block { width: 100%; }
 
 /* ---------------- 首页首屏 ---------------- */
+/* 今日更新条 */
+.dayline {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.dayline-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  letter-spacing: .08em;
+  color: var(--accent);
+  border: 1px solid #c9ddd3;
+  background: var(--accent-soft);
+  border-radius: 3px;
+  padding: 2px 7px;
+}
+
+.dayline p { margin: 0; }
+.dayline p b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.dayline-time { margin-left: auto; color: var(--ink-3); font-size: 12px; }
+
 .hero {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) 268px;
+  grid-template-columns: 232px minmax(0, 1fr) 280px;
   gap: 36px;
-  padding: 40px 0 36px;
+  padding: 34px 0 32px;
   border-bottom: 1px solid var(--line);
 }
 
 .hero-poster {
+  position: relative;
+  display: block;
   width: 232px;
   aspect-ratio: 2 / 3;
   border-radius: var(--radius);
   overflow: hidden;
-  background: #eceae6;
+  background: linear-gradient(160deg, #efece7, #e2dfd8);
   box-shadow: var(--shadow-md);
 }
 
 .hero-poster img { width: 100%; height: 100%; object-fit: cover; }
 
-.hero-body { padding-top: 6px; }
+.hero-badge {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  right: 0;
+  padding: 7px 10px;
+  font-size: 11px;
+  letter-spacing: .06em;
+  color: #fff;
+  background: linear-gradient(to top, rgba(0, 0, 0, .68), rgba(0, 0, 0, 0));
+}
+
+/* 无海报时的底图：片名首字，比灰色圆点占位干净得多 */
+.poster-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(160deg, #f0ede8, #e4e0d9);
+  color: rgba(28, 30, 32, .16);
+  font-weight: 600;
+  line-height: 1;
+  user-select: none;
+}
+
+.thumb .poster-fallback { font-size: 32px; }
+.hero-poster .poster-fallback { font-size: 54px; }
+.rank-thumb .poster-fallback { font-size: 13px; }
+.detail-poster .poster-fallback { font-size: 48px; }
+
+.hero-body { padding-top: 4px; }
 
 .eyebrow {
   display: inline-block;
@@ -252,9 +311,10 @@ img { display: block; }
 
 .hero-title {
   margin: 0 0 10px;
-  font-size: 34px;
-  line-height: 1.24;
-  letter-spacing: -.4px;
+  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
+  font-size: 36px;
+  line-height: 1.22;
+  letter-spacing: -.2px;
   font-weight: 700;
 }
 
@@ -332,7 +392,7 @@ img { display: block; }
   height: 48px;
   border-radius: 3px;
   overflow: hidden;
-  background: #eceae6;
+  background: linear-gradient(160deg, #efece7, #e2dfd8);
   flex-shrink: 0;
 }
 
@@ -407,7 +467,7 @@ img { display: block; }
   aspect-ratio: 2 / 3;
   border-radius: 4px;
   overflow: hidden;
-  background: #edebe7;
+  background: linear-gradient(160deg, #efece7, #e2dfd8);
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .04);
 }
 
@@ -600,11 +660,12 @@ img { display: block; }
 .detail-head { display: grid; grid-template-columns: 216px minmax(0, 1fr); gap: 34px; }
 
 .detail-poster {
+  position: relative;
   width: 216px;
   aspect-ratio: 2 / 3;
   border-radius: var(--radius);
   overflow: hidden;
-  background: #eceae6;
+  background: linear-gradient(160deg, #efece7, #e2dfd8);
   box-shadow: var(--shadow-md);
 }
 

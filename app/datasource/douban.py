@@ -292,14 +292,17 @@ class DoubanClient:
         limit: int = 0,
         exclude: set[str] | None = None,
         max_pages: int = 12,
-    ) -> list[tuple[str, dict[str, Any]]]:
-        """按榜单批量取卡片，返回 [(榜单名, 卡片原始 JSON)]，按 id 去重保序。
+    ) -> list[tuple[str, int, dict[str, Any]]]:
+        """按榜单批量取卡片，返回 [(榜单名, 榜内名次, 卡片原始 JSON)]，按 id 去重保序。
 
         与 ``iter_collection_ids`` 的区别是保留卡片本身，调用方不必再逐部请求详情
         就能建出一条完整影片记录，配额消耗从「1 部 1 次」降到「250 部 1 次」。
+
+        名次取豆瓣榜单里的真实排位（``start + 序号``），不因去重而断号，
+        首页直接按它渲染「热播排名」。
         """
         exclude = exclude or set()
-        cards: list[tuple[str, dict[str, Any]]] = []
+        cards: list[tuple[str, int, dict[str, Any]]] = []
         seen: set[str] = set()
         for name in collections:
             label = COLLECTION_LABELS.get(name, name)
@@ -317,14 +320,14 @@ class DoubanClient:
                 items = payload.get("subject_collection_items") or []
                 if not items:
                     break
-                for item in items:
+                for offset, item in enumerate(items):
                     subject_id = str(item.get("id") or "").strip()
                     if not subject_id or subject_id in seen or subject_id in exclude:
                         continue
                     if item.get("type") and item.get("type") != "movie":
                         continue
                     seen.add(subject_id)
-                    cards.append((name, item))
+                    cards.append((name, start + offset + 1, item))
                     if limit and len(cards) >= limit:
                         logger.info("榜单 %s 新增 %s 部（累计 %s，够用即停）", label, len(cards) - before, len(cards))
                         return cards
@@ -524,6 +527,40 @@ def parse_card_subtitle(text: str) -> dict[str, Any]:
     return result
 
 
+def _card_cover(item: dict[str, Any]) -> str:
+    """卡片海报地址。
+
+    豆瓣各榜单的卡片结构并不统一，同一个字段在不同 collection 里换位置：
+    Top250 / 一周口碑给 ``cover_url`` + ``pic``，高分榜 / 经典榜 / 热映 / 待映
+    只给 ``cover.url``，实时热门两处都有。早先只读前两种，导致非 Top250 进来的
+    影片海报全空——片库一大半是灰块，现在按优先级把这些位置都试一遍。
+    """
+    pic = item.get("pic") or {}
+    cover = item.get("cover") or {}
+    if not isinstance(pic, dict):
+        pic = {}
+    if not isinstance(cover, dict):
+        cover = {}
+    for candidate in (
+        item.get("cover_url"),
+        pic.get("large"),
+        pic.get("normal"),
+        cover.get("url"),
+        cover.get("large"),
+    ):
+        value = clean_text(candidate or "")
+        if value.startswith("http"):
+            return value
+    photos = item.get("photos") or []
+    if isinstance(photos, list):
+        for photo in photos:
+            if isinstance(photo, dict):
+                value = clean_text(photo.get("url") or "")
+                if value.startswith("http"):
+                    return value
+    return ""
+
+
 def card_to_ods_rows(item: dict[str, Any], crawl_time: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """把榜单卡片映射成 (movie_row, credit_rows)。
 
@@ -539,10 +576,7 @@ def card_to_ods_rows(item: dict[str, Any], crawl_time: str) -> tuple[dict[str, A
 
     meta = parse_card_subtitle(str(item.get("card_subtitle") or ""))
     rating = item.get("rating") or {}
-    pic = item.get("pic") or {}
-    cover = clean_text(item.get("cover_url") or "") or clean_text(pic.get("large") or "") or clean_text(
-        pic.get("normal") or ""
-    )
+    cover = _card_cover(item)
 
     movie = {
         "subject_id": subject_id,

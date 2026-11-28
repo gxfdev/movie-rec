@@ -68,11 +68,13 @@
   }
 
   function imgTag(movie, cls, lazy) {
-    return '<img' + (cls ? ' class="' + cls + '"' : '') +
+    var initial = String((movie && movie.title) || '影').slice(0, 1);
+    return '<span class="poster-fallback" aria-hidden="true">' + esc(initial) + '</span>' +
+      '<img' + (cls ? ' class="' + cls + '"' : '') +
       ' src="' + esc(posterUrl(movie)) + '"' +
       ' alt="' + esc(movie.title || '') + '"' +
       (lazy === false ? '' : ' loading="lazy"') +
-      ' onerror="this.onerror=null;this.src=\'/placeholder.svg\'">';
+      ' onerror="this.style.visibility=\'hidden\'">';
   }
 
   /* ---------------- 登录态 ---------------- */
@@ -305,26 +307,27 @@
   async function pageHome() {
     app.innerHTML = '<div style="padding:36px 0">' + skeletonGrid(6) + '</div>';
 
-    var hot;
-    var highRated = [];
-    var fresh = [];
-    try {
-      hot = (await api('/hot?size=18')).items || [];
-    } catch (error) {
-      app.innerHTML = emptyHtml('数据服务暂不可用', error.message);
-      return;
-    }
-    if (!hot.length) {
+    var boot = await Promise.all([
+      api('/chart?key=movie_real_time_hotest&size=11').catch(function () { return null; }),
+      api('/chart?key=movie_weekly_best&size=10').catch(function () { return null; }),
+      api('/hot?size=18').catch(function () { return null; }),
+      api('/movies/search?sort=score&has_cover=1&size=12').catch(function () { return { items: [] }; }),
+      api('/movies/search?sort=new&has_cover=1&size=12').catch(function () { return { items: [] }; }),
+      api('/stats').catch(function () { return null; })
+    ]);
+    var realtime = boot[0] && (boot[0].items || []).length ? boot[0] : null;
+    var weekly = boot[1] && (boot[1].items || []).length ? boot[1] : null;
+    var hot = (boot[2] && boot[2].items) || [];
+    var highRated = (boot[3] && boot[3].items) || [];
+    var fresh = (boot[4] && boot[4].items) || [];
+    var stats = boot[5] || {};
+
+    // 榜首来自豆瓣实时热门榜，随豆瓣榜单滚动更新；接口没数据时退回热度榜
+    var ranked = realtime ? realtime.items : hot;
+    if (!ranked.length) {
       app.innerHTML = emptyHtml('片库还没有数据', '请先运行采集、ETL 与推荐任务');
       return;
     }
-
-    var extra = await Promise.all([
-      api('/movies/search?sort=score&has_cover=1&size=14').catch(function () { return { items: [] }; }),
-      api('/movies/search?sort=new&has_cover=1&size=14').catch(function () { return { items: [] }; })
-    ]);
-    highRated = extra[0].items || [];
-    fresh = extra[1].items || [];
 
     var user = currentUser();
     var rec = null;
@@ -336,44 +339,63 @@
       }
     }
 
-    var featured = hot.filter(function (item) { return (item.intro || '').length > 40; })[0] || hot[0];
-    var featuredDetail = null;
-    if (!featured.intro) {
-      featuredDetail = await api('/movies/' + encodeURIComponent(featured.subject_id))
-        .catch(function () { return null; });
-      if (featuredDetail) featured = featuredDetail;
-    }
-    var sideList = hot.slice(1, 6).map(function (movie, index) {
+    var featured = ranked[0];
+    var featuredDetail = await api('/movies/' + encodeURIComponent(featured.subject_id))
+      .catch(function () { return null; });
+    if (featuredDetail) featured = Object.assign({}, featured, featuredDetail);
+
+    var sideList = ranked.slice(1, 9).map(function (movie) {
       return '<a class="rank-row" href="/movie/' + encodeURIComponent(movie.subject_id) + '" data-link>' +
-        '<span class="rank-no">' + (index + 1) + '</span>' +
+        '<span class="rank-no">' + (movie.rank || 0) + '</span>' +
         '<span class="rank-thumb">' + imgTag(movie) + '</span>' +
         '<span class="rank-info"><span class="rank-title">' + esc(movie.title) + '</span>' +
-        '<span class="rank-sub">' + (movie.year || '') +
-        (scoreText(movie.rating) ? ' · ' + scoreText(movie.rating) + ' 分' : '') + '</span></span></a>';
+        '<span class="rank-sub">' + [movie.year,
+          scoreText(movie.rating) ? scoreText(movie.rating) + ' 分' : ''].filter(Boolean).join(' · ') +
+        '</span></span></a>';
     }).join('');
 
+    var chartName = realtime ? realtime.chart_name || '实时热门' : '热门排行';
+
     var html =
+      '<div class="dayline">' +
+      '<span class="dayline-tag">今日更新</span>' +
+      '<p>豆瓣榜单每日同步，片库 <b>' + Number(stats.movies || 0).toLocaleString() + '</b> 部，' +
+      '累计 <b>' + compactCount(stats.douban_ratings) + '</b> 人评价</p>' +
+      (stats.updated_at
+        ? '<span class="dayline-time">更新于 ' + esc(String(stats.updated_at).slice(5, 16)) + '</span>' : '') +
+      '</div>' +
+
       '<section class="hero">' +
       '<a class="hero-poster" href="/movie/' + encodeURIComponent(featured.subject_id) + '" data-link>' +
-      imgTag(featured, '', false) + '</a>' +
+      imgTag(featured, '', false) +
+      '<span class="hero-badge">' + esc(chartName) + ' No.1</span></a>' +
       '<div class="hero-body">' +
-      '<span class="eyebrow">今日推荐</span>' +
+      '<span class="eyebrow">' + esc(chartName) + '</span>' +
       '<h1 class="hero-title">' + esc(featured.title) + '</h1>' +
       '<div class="hero-meta">' +
       [featured.year, (featured.countries || []).slice(0, 2).join(' '),
-        (featured.genres || []).slice(0, 3).join(' / ')].filter(Boolean)
+        (featured.genres || []).slice(0, 3).join(' / '),
+        featured.duration_min ? featured.duration_min + ' 分钟' : ''].filter(Boolean)
         .map(function (text) { return '<span>' + esc(text) + '</span>'; }).join('<span class="dot"></span>') +
       '</div>' +
       (scoreText(featured.rating)
         ? '<div class="hero-score"><strong>' + scoreText(featured.rating) + '</strong>' +
           '<span>' + esc(countText(featured.rating_count) || '豆瓣评分') + '</span></div>' : '') +
-      '<p class="hero-intro">' + esc((featured.intro || '暂无简介').slice(0, 160)) + '</p>' +
+      '<p class="hero-intro">' + esc((featured.intro || '暂无简介').slice(0, 170)) + '</p>' +
       '<div class="hero-actions">' +
       '<a class="btn btn-primary" href="/movie/' + encodeURIComponent(featured.subject_id) + '" data-link>查看详情</a>' +
-      '<a class="btn" href="/discover" data-link>去发现更多</a>' +
+      '<a class="btn" href="/top" data-link>完整榜单</a>' +
       '</div></div>' +
-      '<aside class="hero-side"><div class="side-head">热门排行</div>' + sideList + '</aside>' +
+      '<aside class="hero-side"><div class="side-head">' + esc(chartName) + ' · 实时排名</div>' +
+      sideList + '</aside>' +
       '</section>';
+
+    if (weekly) {
+      html += sectionHtml(weekly.chart_name || '一周口碑榜', '豆瓣本周口碑，按名次排列', '/top',
+        '<div class="grid">' + weekly.items.map(function (movie) {
+          return cardHtml(movie, { rank: movie.rank });
+        }).join('') + '</div>');
+    }
 
     if (user && rec && rec.items && rec.items.length) {
       html += sectionHtml('为你推荐',
@@ -383,10 +405,10 @@
     }
 
     html += sectionHtml('豆瓣高分', '按评分与评价人数加权排序', '/top?sort=score',
-      gridHtml(highRated.length ? highRated : hot.slice(0, 12)));
+      gridHtml(highRated.length ? highRated : ranked.slice(0, 12)));
 
     html += sectionHtml('最新上映', '按上映年份排序', '/top?sort=new',
-      '<div class="row-scroll">' + (fresh.length ? fresh : hot).slice(0, 14).map(function (movie) {
+      '<div class="row-scroll">' + (fresh.length ? fresh : ranked).slice(0, 14).map(function (movie) {
         return cardHtml(movie);
       }).join('') + '</div>');
 
@@ -706,27 +728,6 @@
     }
   }
 
-  /* ---------------- 关于 ---------------- */
-
-  function pageAbout() {
-    var rows = [
-      ['数据采集', '豆瓣移动端公开接口，配额内自适应限速，每日 03:30 增量更新'],
-      ['数据仓库', 'HDFS 存 ODS 原始分层数据，Hive 按 ODS / DWD / DWS / ADS 四层建模'],
-      ['推荐算法', 'ItemCF 协同过滤 + TF-IDF 内容相似 + 贝叶斯热度，按 0.6 / 0.3 / 0.1 融合'],
-      ['在线服务', 'Redis 缓存 → MySQL 快照 → 热度榜三级读取，FastAPI 提供 REST 接口'],
-      ['运行方式', '单台 Linux 主机，Docker Compose 编排 10 个常驻容器 + 2 个离线任务']
-    ];
-    app.innerHTML = '<div class="sect"><div class="sect-head"><h2>系统说明</h2></div>' +
-      '<p class="prose">MovieRec 是一套可以真正跑起来的电影推荐系统：数据从豆瓣公开接口实时采集，' +
-      '经过 HDFS 与 Hive 的四层数仓加工，离线算出每个用户的推荐列表与影片相似度，' +
-      '再落到 MySQL / Redis 供接口读取。前端不依赖任何框架与构建工具。</p>' +
-      '<dl class="facts" style="margin-top:24px;max-width:760px">' +
-      rows.map(function (row) {
-        return '<div class="fact" style="grid-template-columns:86px minmax(0,1fr)"><dt>' + row[0] +
-          '</dt><dd>' + esc(row[1]) + '</dd></div>';
-      }).join('') + '</dl></div>';
-  }
-
   /* ---------------- 路由 ---------------- */
 
   function navigate(path) {
@@ -743,7 +744,6 @@
     if (path === '/discover') return pageDiscover();
     if (path === '/top') return pageTop();
     if (path === '/me') return pageMe();
-    if (path === '/about') return pageAbout();
     if (match) return pageDetail(decodeURIComponent(match[1]));
     app.innerHTML = emptyHtml('页面不存在', '检查一下地址是否正确');
   }

@@ -40,7 +40,7 @@ done
 
 log "2/5 创建 HDFS 目录"
 docker exec mr-namenode bash -c '
-  hdfs dfs -mkdir -p /warehouse/ods/{movie,movie_credit,user_rating,crawl_log} \
+  hdfs dfs -mkdir -p /warehouse/ods/{movie,movie_credit,user_rating,crawl_log,chart} \
     /warehouse/staging/{rec_result,rec_similar,eval_report} \
     /user/hive/warehouse /tmp/hive /backup
   hdfs dfs -chmod -R 777 /warehouse /user/hive /tmp/hive /backup
