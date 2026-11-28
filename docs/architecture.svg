@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="300" viewBox="0 0 960 300">
+  <rect width="960" height="300" fill="#0b0e16"/>
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f5c451"/><stop offset="1" stop-color="#e0763d"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#f5c451"/>
+    </marker>
+  </defs>
+  <text x="28" y="42" fill="#f5c451" font-size="14" font-family="sans-serif" letter-spacing="3">MOVIEREC ARCHITECTURE</text>
+  <g font-family="sans-serif" font-size="13" fill="#eef1f7">
+    <g fill="#171d2c" stroke="#2a3245">
+      <rect x="28" y="80" width="150" height="70" rx="12"/>
+      <rect x="222" y="80" width="150" height="70" rx="12"/>
+      <rect x="416" y="80" width="150" height="70" rx="12"/>
+      <rect x="610" y="80" width="150" height="70" rx="12"/>
+      <rect x="804" y="80" width="128" height="70" rx="12"/>
+      <rect x="222" y="200" width="150" height="60" rx="12"/>
+      <rect x="416" y="200" width="150" height="60" rx="12"/>
+      <rect x="610" y="200" width="150" height="60" rx="12"/>
+    </g>
+    <text x="52" y="112">限速爬虫</text><text x="52" y="132" fill="#94a0b8">crawler</text>
+    <text x="246" y="112">HDFS ODS</text><text x="246" y="132" fill="#94a0b8">Hadoop 3.2.1</text>
+    <text x="440" y="112">DWD / DWS</text><text x="440" y="132" fill="#94a0b8">Hive 2.3.0 ETL</text>
+    <text x="634" y="112">ADS 推荐结果</text><text x="634" y="132" fill="#94a0b8">ItemCF + 内容</text>
+    <text x="822" y="112">Web 8080</text><text x="822" y="132" fill="#94a0b8">Nginx SPA</text>
+    <text x="246" y="226">MySQL 8</text><text x="246" y="246" fill="#94a0b8">快照 / 行为</text>
+    <text x="440" y="226">Redis 7.2</text><text x="440" y="246" fill="#94a0b8">缓存 / 限流</text>
+    <text x="634" y="226">FastAPI 8000</text><text x="634" y="246" fill="#94a0b8">三级降级</text>
+  </g>
+  <g stroke="url(#g)" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M178,115 H218"/><path d="M372,115 H412"/><path d="M566,115 H606"/><path d="M760,115 H800"/>
+    <path d="M685,150 V196"/><path d="M610,230 H570"/><path d="M416,230 H376"/>
+  </g>
+</svg>

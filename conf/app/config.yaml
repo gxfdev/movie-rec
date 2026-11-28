@@ -1,0 +1,64 @@
+crawler:
+  qps: 0.33                    # 全局速率：约 1 请求 / 3 秒
+  jitter_seconds: 2.0          # 随机抖动上限，避免规律请求
+  max_retry: 3
+  backoff_base: 2              # 2s -> 8s -> 32s
+  cooldown_minutes: 30
+  max_comments_pages: 10
+  incremental_days: 7
+  score_change_threshold: 0.01
+  max_pages_per_run: 1200
+  user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+  # 抓取型数据源（可选）。默认推荐走 datasource 的 TMDB / MovieLens，
+  # 只有在你确认目标站点条款允许时才启用下面的种子。
+  seeds:
+    - "https://movie.douban.com/top250"
+    - "https://movie.douban.com/chart"
+  robots_cache_hours: 24
+  # 必须为 true：robots.txt 禁止的路径一律跳过
+  respect_robots: true
+
+# 真实数据源（python -m datasource.sync）
+datasource:
+  tmdb:
+    language: zh-CN              # 有中文元数据时优先返回
+    region: CN
+    window: day                  # trending 窗口：day / week
+    pages: 3                     # 每个榜单抓取页数，每页 20 部
+  movielens:
+    dir: /data/movielens
+    url: "https://files.grouplens.org/datasets/movielens/ml-latest-small.zip"
+    # 需要更大矩阵时改成 ml-25m.zip（约 250MB，2500 万条评分）
+    min_ratings: 20              # 影片至少被评分 20 次才入库
+    min_user_ratings: 5          # 用户至少评分 5 部才参与协同过滤
+
+hive:
+  host: hive-server
+  port: 10000
+  auth: NOSASL
+  database: default
+  query_timeout: 600
+
+rec:
+  w_cf: 0.60
+  w_content: 0.30
+  w_hot: 0.10
+  topk_neighbor: 50
+  min_co_rating: 5
+  bayes_m: 500
+  bayes_c: 6.9
+  topn_output: 20
+  similar_topn: 20
+  min_ratings_for_cf: 5        # 少于该值走冷启动
+  genre_cap_in_top10: 3
+  director_cap_in_top10: 1
+  algo_version: hybrid-v1.2
+  eval_users: 1000             # 离线评估抽样用户数
+
+api:
+  default_size: 10
+  max_size: 50
+  cache_ttl_user: 21600        # 6h
+  cache_ttl_similar: 86400     # 24h
+  cache_ttl_hot: 3600          # 1h
+  rate_limit_per_minute: 60

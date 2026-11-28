@@ -1,0 +1,426 @@
+name: movie-rec
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+# 应用镜像：本地可 build；GitHub 镜像部署时通过 APP_IMAGE 覆盖
+# 构建上下文为仓库根（镜像内需要 conf/app/config.yaml）
+x-app-common: &app-common
+  image: ${APP_IMAGE:-movie-rec/app:1.0}
+  build:
+    context: .
+    dockerfile: app/Dockerfile
+  networks:
+    - movie-net
+  logging: *default-logging
+
+services:
+
+  # ---------------- HDFS ----------------
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: mr-namenode
+    hostname: namenode
+    restart: unless-stopped
+    environment:
+      CLUSTER_NAME: movie-rec
+      TZ: ${TZ}
+    env_file:
+      - ./conf/hadoop.env
+    ports:
+      - "127.0.0.1:9870:9870"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - nn_data:/hadoop/dfs/name
+      - ./data/raw:/raw:ro
+    networks:
+      - movie-net
+    mem_limit: ${NN_MEM}
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/9870' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: mr-datanode
+    hostname: datanode
+    restart: unless-stopped
+    depends_on:
+      namenode:
+        condition: service_healthy
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870"
+      CLUSTER_NAME: movie-rec
+      TZ: ${TZ}
+    env_file:
+      - ./conf/hadoop.env
+    ports:
+      - "127.0.0.1:9864:9864"
+    volumes:
+      - dn_data:/hadoop/dfs/data
+    networks:
+      - movie-net
+    mem_limit: ${DN_MEM}
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/9864' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  # ---------------- Hive ----------------
+  hive-metastore-postgresql:
+    image: bde2020/hive-metastore-postgresql:2.3.0
+    container_name: mr-hive-pg
+    hostname: hive-metastore-postgresql
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: ${PG_DB}
+      TZ: ${TZ}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - movie-net
+    mem_limit: ${PG_MEM}
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  hive-metastore:
+    image: bde2020/hive:2.3.0-postgresql-metastore
+    container_name: mr-hive-metastore
+    hostname: hive-metastore
+    restart: unless-stopped
+    depends_on:
+      hive-metastore-postgresql:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+    command: /opt/hive/bin/hive --service metastore
+    environment:
+      TZ: ${TZ}
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionURL: jdbc:postgresql://hive-metastore-postgresql/metastore
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionDriverName: org.postgresql.Driver
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionUserName: ${PG_USER}
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionPassword: ${PG_PASSWORD}
+      HIVE_SITE_CONF_datanucleus_schema_autoCreateAll: "true"
+      HIVE_SITE_CONF_hive_metastore_uris: thrift://hive-metastore:9083
+      HIVE_SITE_CONF_hive_metastore_warehouse_dir: hdfs://namenode:9000/user/hive/warehouse
+    ports:
+      - "127.0.0.1:9083:9083"
+    networks:
+      - movie-net
+    mem_limit: ${MS_MEM}
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/9083' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  hive-server:
+    image: bde2020/hive:2.3.0-postgresql-metastore
+    container_name: mr-hive-server
+    hostname: hive-server
+    restart: unless-stopped
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+    command: /opt/hive/bin/hive --service hiveserver2
+    environment:
+      TZ: ${TZ}
+      HIVE_SITE_CONF_hive_metastore_uris: thrift://hive-metastore:9083
+      HIVE_SITE_CONF_hive_server2_thrift_bind_host: 0.0.0.0
+      HIVE_SITE_CONF_hive_server2_host: 0.0.0.0
+      HIVE_SITE_CONF_hive_server2_thrift_port: "10000"
+      HIVE_SITE_CONF_hive_server2_authentication: NOSASL
+      HIVE_SITE_CONF_hive_server2_enable_doAs: "false"
+      HIVE_SITE_CONF_hive_server2_webui_enabled: "true"
+      HIVE_SITE_CONF_hive_server2_webui_port: "10002"
+      HIVE_SITE_CONF_hive_exec_mode_local_auto: "true"
+      HIVE_SITE_CONF_hive_exec_mode_local_auto_inputbytes_per_reducer: "134217728"
+      HIVE_SITE_CONF_hive_exec_dynamic_partition: "true"
+      HIVE_SITE_CONF_hive_exec_dynamic_partition_mode: nonstrict
+      HIVE_SITE_CONF_hive_auto_convert_join_noconditionaltask: "true"
+      HIVE_SITE_CONF_hive_server2_asynchronous_execution: "true"
+    ports:
+      - "127.0.0.1:10000:10000"
+      - "127.0.0.1:10002:10002"
+    volumes:
+      - ./sql:/sql:ro
+    networks:
+      - movie-net
+    mem_limit: ${HS2_MEM}
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/10000' || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+
+  # ---------------- 业务存储 ----------------
+  mysql:
+    image: mysql:8.0
+    container_name: mr-mysql
+    hostname: mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+      - --max-connections=300
+      - --innodb-buffer-pool-size=512M
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      TZ: ${TZ}
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./sql/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - movie-net
+    mem_limit: ${MYSQL_MEM}
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: mr-redis
+    hostname: redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      - --maxmemory
+      - 480mb
+      - --maxmemory-policy
+      - allkeys-lru
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      TZ: ${TZ}
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - movie-net
+    mem_limit: ${REDIS_MEM}
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------------- 在线应用 ----------------
+  api:
+    <<: *app-common
+    container_name: mr-api
+    hostname: api
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 2
+    environment:
+      TZ: ${TZ}
+      APP_ENV: prod
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      HIVE_HOST: hive-server
+      HIVE_PORT: "10000"
+      JWT_SECRET: ${JWT_SECRET}
+      USER_HASH_SALT: ${USER_HASH_SALT}
+      LOG_DIR: /logs/api
+    ports:
+      - "0.0.0.0:${API_PORT}:8000"
+    volumes:
+      - ./logs/api:/logs/api
+      - ./data/exports:/exports
+      - ./conf/app/config.yaml:/app/config.yaml:ro
+    mem_limit: ${API_MEM}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8000/api/v1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  crawler:
+    <<: *app-common
+    container_name: mr-crawler
+    hostname: crawler
+    restart: unless-stopped
+    depends_on:
+      namenode:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: python -m crawler.scheduler
+    environment:
+      TZ: ${TZ}
+      CRAWL_QPS: ${CRAWL_QPS}
+      CRAWL_MAX_PAGES: ${CRAWL_MAX_PAGES}
+      WEBHDFS_URL: http://namenode:9870/webhdfs/v1
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      USER_HASH_SALT: ${USER_HASH_SALT}
+      RAW_DIR: /raw
+      LOG_DIR: /logs/crawler
+      # ---- 真实数据源 ----
+      DATA_SOURCE: ${DATA_SOURCE:-movielens}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      TMDB_LANGUAGE: ${TMDB_LANGUAGE:-zh-CN}
+      TMDB_REGION: ${TMDB_REGION:-CN}
+      MOVIELENS_DIR: /data/movielens
+      MOVIELENS_URL: ${MOVIELENS_URL:-https://files.grouplens.org/datasets/movielens/ml-latest-small.zip}
+      MOVIELENS_MIN_RATINGS: ${MOVIELENS_MIN_RATINGS:-20}
+    volumes:
+      - ./data/raw:/raw
+      - ./data/failed:/failed
+      - ./data/state:/state
+      - ./data/movielens:/data/movielens
+      - ./logs/crawler:/logs/crawler
+      - ./conf/app/config.yaml:/app/config.yaml:ro
+    mem_limit: ${JOB_MEM}
+
+  web:
+    image: ${WEB_IMAGE:-movie-rec/web:1.0}
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: mr-web
+    hostname: web
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "0.0.0.0:${WEB_PORT}:80"
+    volumes:
+      - ./logs/nginx:/var/log/nginx
+    networks:
+      - movie-net
+    mem_limit: 128m
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ---------------- 离线任务（不随 up 启动） ----------------
+  etl:
+    <<: *app-common
+    profiles: ["jobs"]
+    container_name: mr-etl
+    hostname: etl
+    depends_on:
+      hive-server:
+        condition: service_healthy
+    command: python -m etl.run
+    environment:
+      TZ: ${TZ}
+      HIVE_HOST: hive-server
+      HIVE_PORT: "10000"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      LOG_DIR: /logs/etl
+    volumes:
+      - ./logs/etl:/logs/etl
+      - ./sql:/sql:ro
+      - ./conf/app/config.yaml:/app/config.yaml:ro
+    mem_limit: ${JOB_MEM}
+
+  recommender:
+    <<: *app-common
+    profiles: ["jobs"]
+    container_name: mr-rec
+    hostname: recommender
+    depends_on:
+      hive-server:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: python -m rec.train
+    environment:
+      TZ: ${TZ}
+      HIVE_HOST: hive-server
+      HIVE_PORT: "10000"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DB: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      WEBHDFS_URL: http://namenode:9870/webhdfs/v1
+      LOG_DIR: /logs/rec
+    volumes:
+      - ./logs/rec:/logs/rec
+      - ./sql:/sql:ro
+      - ./conf/app/config.yaml:/app/config.yaml:ro
+    mem_limit: 1536m
+
+networks:
+  movie-net:
+    name: movie-net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  nn_data:
+  dn_data:
+  pg_data:
+  mysql_data:
+  redis_data:

@@ -1,0 +1,29 @@
+# 统一换行符：仓库里所有文本文件一律 LF。
+# 否则在 Windows 上编辑过的 .sh / Makefile 推到 Linux 会报
+#   bash: $'\r': command not found
+#   Makefile:4: *** missing separator
+* text=auto eol=lf
+
+*.sh      text eol=lf
+*.py      text eol=lf
+*.hql     text eol=lf
+*.sql     text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.conf    text eol=lf
+*.env     text eol=lf
+*.md      text eol=lf
+*.js      text eol=lf
+*.css     text eol=lf
+*.html    text eol=lf
+*.svg     text eol=lf
+*.txt     text eol=lf
+Makefile      text eol=lf
+Dockerfile    text eol=lf
+
+# 二进制资源不做转换
+*.png     binary
+*.jpg     binary
+*.zip     binary
+*.tar     binary
+*.gz      binary

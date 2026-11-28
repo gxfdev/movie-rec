@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="MovieRec 电影推荐系统 —— 基于 Hadoop + Hive 的智能推荐" />
+  <title>MovieRec · 发现下一部好电影</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="/" data-link>
+        <span class="brand-mark">M</span>
+        <span class="brand-text">Movie<span>Rec</span></span>
+      </a>
+      <nav class="nav">
+        <a href="/" data-link>发现</a>
+        <a href="/search" data-link>找电影</a>
+        <a href="/about" data-link>关于</a>
+      </nav>
+      <form class="header-search" id="header-search">
+        <input type="search" name="q" placeholder="搜索片名、导演、演员…" aria-label="搜索影片" />
+        <button type="submit" aria-label="搜索">⌕</button>
+      </form>
+      <div class="header-actions" id="header-actions"></div>
+    </div>
+  </header>
+
+  <main id="app" aria-live="polite">
+    <div class="loading"><div class="spinner"></div><p>正在加载…</p></div>
+  </main>
+
+  <footer class="site-footer">
+    <div>
+      <strong>MovieRec</strong> · Hadoop + Hive + Redis + FastAPI 驱动的电影推荐演示
+    </div>
+    <div class="footer-links">
+      <a href="/api/v1/health" target="_blank" rel="noopener">API 健康</a>
+      <a href="/docs" target="_blank" rel="noopener">接口文档</a>
+    </div>
+  </footer>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+# secrets & local environment
+.env
+.env.*
+!.env.example
+!.env.ghcr.example
+
+# runtime data
+data/raw/
+data/failed/
+data/state/
+data/exports/
+data/movielens/
+# logs/ 整目录排除后无法用 !logs/.gitkeep 恢复，所以先放行目录再排除内容
+logs/*
+!logs/.gitkeep
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# editors / os
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# docker
+*.tar
+*.tar.gz
