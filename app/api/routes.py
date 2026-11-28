@@ -115,6 +115,14 @@ def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     return envelope(row)
 
 
+@router.get("/me/behaviors")
+def my_behaviors(
+    limit: int = Query(60, ge=1, le=200),
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return envelope({"items": services.list_behaviors(str(user["sub"]), limit)})
+
+
 # ---------------- 推荐 ----------------
 @router.get("/recommend")
 def recommend(
@@ -215,11 +223,14 @@ def search_movies(
     year_from: int | None = Query(None, ge=1900, le=2035),
     year_to: int | None = Query(None, ge=1900, le=2035),
     min_score: float | None = Query(None, ge=0, le=10),
+    sort: str = Query("score", description="score / hot / new / rating"),
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
 ) -> dict[str, Any]:
     if year_from and year_to and year_from > year_to:
         raise APIError(40001, "year_from 不能大于 year_to", 400)
+    if sort not in {"score", "hot", "new", "rating"}:
+        raise APIError(40001, "sort 只支持 score/hot/new/rating", 400)
     return envelope(
         services.search_movies(
             q=q,
@@ -229,8 +240,14 @@ def search_movies(
             min_score=min_score,
             page=page,
             size=size,
+            sort=sort,
         )
     )
+
+
+@router.get("/genres")
+def genres(limit: int = Query(14, ge=1, le=40)) -> dict[str, Any]:
+    return envelope({"items": services.genre_stats(limit)})
 
 
 @router.get("/movies/{subject_id}")
@@ -241,6 +258,7 @@ def movie_detail(subject_id: str) -> dict[str, Any]:
         raise APIError(40401, "影片不存在", 404)
     payload = dict(movie)
     payload["similar"] = services.get_similar(subject_id, 6)
+    payload["reviews"] = services.get_reviews(subject_id, 6)
     return envelope(payload)
 
 

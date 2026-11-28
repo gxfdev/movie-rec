@@ -117,6 +117,56 @@ def write_similar(similar: list[tuple[str, str, float, int, str]], dt: str) -> i
     return total
 
 
+REVIEW_DDL = """
+CREATE TABLE IF NOT EXISTS movie_review (
+  id           BIGINT       NOT NULL AUTO_INCREMENT,
+  subject_id   VARCHAR(32)  NOT NULL,
+  excerpt      VARCHAR(200) NOT NULL,
+  useful_count INT          DEFAULT 0,
+  comment_time VARCHAR(32)  DEFAULT NULL,
+  PRIMARY KEY (id),
+  KEY idx_subject (subject_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+REVIEW_SQL = """
+SELECT subject_id, comment_digest, useful_count, comment_time FROM (
+  SELECT subject_id, comment_digest, useful_count, comment_time,
+         ROW_NUMBER() OVER (PARTITION BY subject_id ORDER BY useful_count DESC) AS rn
+  FROM dwd.fact_user_rating
+  WHERE comment_digest IS NOT NULL AND length(comment_digest) > 8
+) t WHERE rn <= 6
+"""
+
+
+def write_reviews() -> int:
+    """把 DWD 层的真实短评摘要搬到 MySQL，供详情页展示。失败不影响主流程。"""
+    try:
+        rows = hive.query(REVIEW_SQL)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("短评同步跳过：%s", exc)
+        return 0
+    if not rows:
+        return 0
+    payload = [
+        (
+            str(row.get("subject_id") or ""),
+            str(row.get("comment_digest") or "")[:200],
+            int(row.get("useful_count") or 0),
+            str(row.get("comment_time") or ""),
+        )
+        for row in rows
+        if row.get("subject_id") and row.get("comment_digest")
+    ]
+    mysql.execute(REVIEW_DDL)
+    mysql.execute("TRUNCATE TABLE movie_review")
+    sql = "INSERT INTO movie_review (subject_id, excerpt, useful_count, comment_time) VALUES (%s,%s,%s,%s)"
+    total = 0
+    for chunk in _chunks(payload, 500):
+        total += mysql.execute_many(sql, chunk)
+    return total
+
+
 def write_eval(metrics: dict[str, float], dt: str) -> None:
     baseline = metrics.get("baseline_HitRate@10", 0.0)
     for metric, value in metrics.items():
@@ -466,9 +516,11 @@ def main() -> None:
             movie_rows = upsert_movies(dataset)
             rec_rows = write_recs(recs, dt)
             sim_rows = write_similar(similar, dt)
+            review_rows = write_reviews()
             if metrics:
                 write_eval(metrics, dt)
-            logger.info("mysql written movies=%s recs=%s similar=%s", movie_rows, rec_rows, sim_rows)
+            logger.info("mysql written movies=%s recs=%s similar=%s reviews=%s",
+                        movie_rows, rec_rows, sim_rows, review_rows)
 
             cached = write_redis(dataset, recs, similar, hot, item_ids)
             logger.info("redis written keys=%s", cached)

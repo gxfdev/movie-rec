@@ -279,10 +279,13 @@ services:
       JWT_SECRET: ${JWT_SECRET}
       USER_HASH_SALT: ${USER_HASH_SALT}
       LOG_DIR: /logs/api
+      # 海报缓存目录：/img/{id} 首次访问时带豆瓣 Referer 取图并落盘
+      POSTER_DIR: /data/posters
     ports:
       - "0.0.0.0:${API_PORT}:8000"
     volumes:
       - ./logs/api:/logs/api
+      - ./data/posters:/data/posters
       - ./data/exports:/exports
       - ./conf/app/config.yaml:/app/config.yaml:ro
     mem_limit: ${API_MEM}
@@ -323,10 +326,10 @@ services:
       # ---- 数据源（全部由代码直接抓取，无需任何 API Key）----
       DATA_SOURCE: ${DATA_SOURCE:-douban}
       # 豆瓣移动端公开接口（默认源）
-      DOUBAN_LIMIT: ${DOUBAN_LIMIT:-60}
+      DOUBAN_LIMIT: ${DOUBAN_LIMIT:-1200}
       DOUBAN_INTEREST_PAGES: ${DOUBAN_INTEREST_PAGES:-2}
-      DOUBAN_COLLECTIONS: ${DOUBAN_COLLECTIONS:-movie_top250,movie_showing,movie_hot_gaia,movie_weekly_best}
-      DOUBAN_QPS: ${DOUBAN_QPS:-0.5}
+      DOUBAN_COLLECTIONS: ${DOUBAN_COLLECTIONS:-movie_top250,movie_score,movie_classic,movie_hot_gaia,movie_showing,movie_weekly_best,movie_real_time_hotest,movie_soon}
+      DOUBAN_QPS: ${DOUBAN_QPS:-0.45}
       DOUBAN_COOKIE: ${DOUBAN_COOKIE:-}
       # TMDB 为可选增强，留空即跳过
       TMDB_API_KEY: ${TMDB_API_KEY:-}

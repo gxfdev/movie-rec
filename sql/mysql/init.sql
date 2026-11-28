@@ -105,3 +105,14 @@ CREATE TABLE IF NOT EXISTS eval_report (
   UNIQUE KEY uk_dt_algo_metric (dt, algo_ver, metric),
   KEY idx_dt (dt)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 真实短评摘要（DWD 层 comment_digest 同步而来，供详情页展示）
+CREATE TABLE IF NOT EXISTS movie_review (
+  id           BIGINT       NOT NULL AUTO_INCREMENT,
+  subject_id   VARCHAR(32)  NOT NULL,
+  excerpt      VARCHAR(200) NOT NULL,
+  useful_count INT          DEFAULT 0,
+  comment_time VARCHAR(32)  DEFAULT NULL,
+  PRIMARY KEY (id),
+  KEY idx_subject (subject_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

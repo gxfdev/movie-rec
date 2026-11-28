@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from prometheus_client import make_asgi_app
 
 from api.errors import APIError, envelope
+from api.images import router as image_router
 from api.metrics import REQUEST_COUNT, REQUEST_LATENCY
 from api.routes import router
 from common.config import app_env, cfg
@@ -36,6 +37,7 @@ app.add_middleware(
 )
 
 app.include_router(router)
+app.include_router(image_router)
 app.mount("/metrics", make_asgi_app())
 
 

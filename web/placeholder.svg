@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">
+  <rect width="300" height="450" fill="#edebe7"/>
+  <g fill="none" stroke="#cfcdc7" stroke-width="2">
+    <rect x="118" y="190" width="64" height="46" rx="4"/>
+    <path d="M126 190v-10M136 190v-10M146 190v-10M156 190v-10M166 190v-10M174 190v-10"/>
+    <path d="M118 204h64M118 218h64"/>
+  </g>
+  <text x="150" y="272" font-family="sans-serif" font-size="12" fill="#a8a6a0" text-anchor="middle">暂无海报</text>
+</svg>

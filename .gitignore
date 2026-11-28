@@ -10,6 +10,7 @@ data/failed/
 data/state/
 data/exports/
 data/movielens/
+data/posters/
 # logs/ 整目录排除后无法用 !logs/.gitkeep 恢复，所以先放行目录再排除内容
 logs/*
 !logs/.gitkeep

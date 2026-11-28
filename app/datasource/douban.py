@@ -1,17 +1,14 @@
-"""豆瓣移动端公开接口数据源（**无需任何 API Key**）。
+"""豆瓣移动端公开接口数据源，无需 API Key。
 
-数据来自豆瓣移动版 Web（m.douban.com）自身调用的公开端点，无需注册、无需密钥：
-
-    GET /rexxar/api/v2/subject_collection/{name}/items   榜单（Top250 / 正在热映 / 热门 / 口碑榜）
+    GET /rexxar/api/v2/subject_collection/{name}/items   榜单（Top250 / 高分 / 经典 / 热映）
     GET /rexxar/api/v2/movie/{id}                        影片详情（片名/年份/类型/国家/导演/演员/评分）
     GET /rexxar/api/v2/movie/{id}/interests              用户短评（含真实星级，用于协同过滤）
 
-产出字段严格对齐 ``common/schema.py`` 的 ``MOVIE_FIELDS`` / ``CREDIT_FIELDS`` / ``RATING_FIELDS``，
-与 TMDB / MovieLens / 网页爬虫三条链路完全同构，下游 ETL / 推荐 / API 无需任何改动。
+产出字段对齐 ``common/schema.py`` 的 MOVIE_FIELDS / CREDIT_FIELDS / RATING_FIELDS，
+与 TMDB / MovieLens 链路同构，下游 ETL / 推荐 / API 不需要改动。
 
-为什么不用 movie.douban.com 的 HTML 页面：
-    桌面版详情页现在会返回 JS 挑战页（"载入中..." + sha512 校验），requests 拿到的是 2.9KB
-    空壳，解析必然失败。移动端 rexxar 接口直接返回 JSON，既稳定又省流量，且限速友好。
+桌面版 movie.douban.com 现在返回 JS 挑战页（"载入中..." + sha512），requests 拿到的是
+2.9KB 空壳，所以这里走移动端的 rexxar JSON 接口。
 """
 
 from __future__ import annotations
@@ -39,10 +36,22 @@ DEFAULT_UA = (
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
 )
 
-# 默认采集的榜单。顺序即优先级：Top250 是长尾稳定库，热映/热门保证"实时更新"。
-DEFAULT_COLLECTIONS = ("movie_top250", "movie_showing", "movie_hot_gaia", "movie_weekly_best")
+# 默认采集的榜单。顺序即优先级：Top250 与高分/经典两个 500 长榜撑起片库规模，
+# 热映/热门/口碑榜保证每天都有新片进来。
+DEFAULT_COLLECTIONS = (
+    "movie_top250",
+    "movie_score",
+    "movie_classic",
+    "movie_hot_gaia",
+    "movie_showing",
+    "movie_weekly_best",
+    "movie_real_time_hotest",
+    "movie_soon",
+)
 COLLECTION_LABELS = {
     "movie_top250": "豆瓣 Top250",
+    "movie_score": "豆瓣高分榜",
+    "movie_classic": "豆瓣经典榜",
     "movie_showing": "正在热映",
     "movie_soon": "即将上映",
     "movie_hot_gaia": "热门电影",
@@ -66,41 +75,55 @@ class DoubanRateLimited(DoubanError):
 
 
 class RateLimiter:
-    """自适应限速：失败就放慢，成功后逐步回到基准速度。
+    """按出口 IP 配额节流的令牌桶。
 
-    实测结论（2026-11 于 3 个出口 IP）：rexxar 接口在请求过快时不返回 429，
-    而是返回 **HTTP 400**。因此 400 必须当作限流信号处理——退避重试并降低速率，
-    否则会被误判成"接口不存在"而大量丢数据。
+    实测（2026-11，匿名出口 IP）：60 秒窗口内前 35~37 次请求正常，第 38 次起
+    返回 HTTP 400 + code 1309，之后该窗口内全部失败。所以稳态速率必须压在
+    30 次/分钟以内，同时用一个小容量令牌桶允许短突发，避免每 60 秒都卡在窗口边界。
     """
 
-    def __init__(self, qps: float, jitter: float, max_interval: float = 60.0) -> None:
-        self.base_interval = 1.0 / max(qps, 0.01)
-        self.interval = self.base_interval
+    def __init__(self, qps: float, jitter: float, capacity: float = 3.0, min_rate: float = 0.15) -> None:
+        self.base_rate = max(0.05, qps)
+        self.rate = self.base_rate
+        self.capacity = max(1.0, capacity)
+        self.tokens = self.capacity
         self.jitter = max(0.0, jitter)
-        self.max_interval = max_interval
-        self.last = 0.0
+        self.min_rate = min_rate
+        self.updated = time.monotonic()
         self.penalties = 0
 
     def wait(self) -> None:
-        now = time.monotonic()
-        delay = self.interval + (random.random() * self.jitter if self.jitter else 0.0)
-        if now - self.last < delay:
-            time.sleep(delay - (now - self.last))
-        self.last = time.monotonic()
+        while True:
+            now = time.monotonic()
+            self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+            self.updated = now
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                break
+            time.sleep(min(2.0, (1.0 - self.tokens) / self.rate))
+        if self.jitter:
+            time.sleep(random.random() * self.jitter)
 
     def penalize(self) -> None:
-        """被限流：间隔翻倍（上限 max_interval）。"""
+        """被限流：速率打折、清空令牌，短时间内不再突发。"""
         self.penalties += 1
-        self.interval = min(self.max_interval, self.interval * 2)
+        self.rate = max(self.min_rate, self.rate * 0.7)
+        self.tokens = 0.0
+        self.updated = time.monotonic()
+
+    def cooldown(self, seconds: float = 65.0) -> None:
+        """命中 IP 限流后原地等待一个窗口，比直接抛错更适合长跑采集。"""
+        self.penalize()
+        time.sleep(seconds + random.random() * 10)
 
     def reward(self) -> None:
-        """请求成功：缓慢回落，避免长期滞留低速。"""
-        if self.interval > self.base_interval:
-            self.interval = max(self.base_interval, self.interval * 0.85)
+        """请求成功：极缓慢地回到基准速率，避免长期滞留低速。"""
+        if self.rate < self.base_rate:
+            self.rate = min(self.base_rate, self.rate * 1.02)
 
     @property
     def effective_qps(self) -> float:
-        return 1.0 / self.interval
+        return self.rate
 
 
 @dataclass
@@ -115,12 +138,15 @@ class DoubanClient:
     cookie: str = field(default_factory=lambda: env("DOUBAN_COOKIE", "") or "")
     timeout: int = 20
     max_retry: int = 3
+    max_cooldowns: int = 6
+    cooldown_seconds: float = 65.0
     _session: requests.Session = field(init=False, repr=False)
     _limiter: RateLimiter = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        qps = env_float("DOUBAN_QPS", float(cfg("datasource.douban.qps", 0.5)))
-        jitter = env_float("DOUBAN_JITTER", float(cfg("datasource.douban.jitter_seconds", 0.8)))
+        qps = env_float("DOUBAN_QPS", float(cfg("datasource.douban.qps", 0.45)))
+        jitter = env_float("DOUBAN_JITTER", float(cfg("datasource.douban.jitter_seconds", 0.6)))
+        self.max_cooldowns = env_int("DOUBAN_MAX_COOLDOWNS", self.max_cooldowns)
         self._session = requests.Session()
         headers = {
             "User-Agent": self.user_agent,
@@ -145,14 +171,17 @@ class DoubanClient:
         url = f"{BASE}/{path.lstrip('/')}"
         headers = {"Referer": referer} if referer else {}
         last = ""
-        for attempt in range(self.max_retry + 1):
+        attempt = 0
+        cooldowns = 0
+        while attempt <= self.max_retry:
             self._limiter.wait()
             try:
                 response = self._session.get(url, params=params, headers=headers, timeout=self.timeout)
             except requests.RequestException as exc:
                 last = f"{type(exc).__name__}: {exc}"
                 self._limiter.penalize()
-                time.sleep(min(60, 2 ** (attempt + 1)))
+                time.sleep(min(20, 2 ** (attempt + 1)))
+                attempt += 1
                 continue
 
             if response.status_code == 200:
@@ -161,28 +190,34 @@ class DoubanClient:
                 except ValueError:
                     last = "响应不是合法 JSON（可能被风控）"
                     self._limiter.penalize()
-                    time.sleep(min(60, 2 ** (attempt + 1)))
+                    time.sleep(min(20, 2 ** (attempt + 1)))
+                    attempt += 1
                     continue
                 self._limiter.reward()
                 return payload
 
             last = f"HTTP {response.status_code}"
             if response.status_code == 400 and self._is_rate_limited(response):
-                # IP 级限流：再多试也没用，交给上层决定等待或降级
-                raise DoubanRateLimited(
-                    "豆瓣 IP 限流（code 1309 subject_ip_rate_limit）。"
-                    "换 UA/Cookie 均无效，需等 10~60 分钟或降低 DOUBAN_QPS；"
-                    "也可配置 DOUBAN_COOKIE 提高限额。"
-                )
-            if response.status_code in self.RETRY_STATUS:
-                # 400 即限流：指数退避 + 主动降速，再试
-                self._limiter.penalize()
-                wait = min(60, 2 ** (attempt + 2))
+                cooldowns += 1
+                if cooldowns > self.max_cooldowns:
+                    raise DoubanRateLimited(
+                        "豆瓣 IP 限流（code 1309 subject_ip_rate_limit），"
+                        f"已连续冷却 {cooldowns - 1} 次仍未恢复。换 UA/Cookie 均无效，"
+                        "只能换出口 IP 或等待 10~60 分钟；也可在 .env 里调低 DOUBAN_QPS。"
+                    )
+                wait = self.cooldown_seconds
                 logger.warning(
-                    "%s 返回 %s（限流），降速至 %.2f req/s，等待 %ss 后重试 %s/%s",
-                    path, response.status_code, self._limiter.effective_qps, wait, attempt + 1, self.max_retry,
+                    "%s 触发 IP 限流，冷却 %.0fs 后继续（%s/%s），当前速率 %.2f req/s",
+                    path, wait, cooldowns, self.max_cooldowns, self._limiter.effective_qps,
                 )
+                self._limiter.cooldown(wait)
+                continue  # 冷却后重试同一请求，不消耗重试次数
+            if response.status_code in self.RETRY_STATUS:
+                self._limiter.penalize()
+                wait = min(20, 2 ** (attempt + 1))
+                logger.warning("%s 返回 %s，%.0fs 后重试 %s/%s", path, response.status_code, wait, attempt + 1, self.max_retry)
                 time.sleep(wait)
+                attempt += 1
                 continue
             break
         raise DoubanError(f"{url} 请求失败：{last}")

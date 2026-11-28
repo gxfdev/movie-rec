@@ -744,10 +744,13 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=<hash>&size=5" | python3
 | POST | `/api/v1/auth/guest` | 游客账号 |
 | GET | `/api/v1/auth/me` | 当前用户（需 Bearer） |
 | GET | `/api/v1/recommend?user_id=&size=&algo=` | 推荐，`algo` 可选 `hybrid/cf/content/hot` |
-| GET | `/api/v1/movies/search?q=&genre=&year_from=&year_to=&page=&size=` | 搜索 |
-| GET | `/api/v1/movies/{subject_id}` | 详情（含相似 6 条） |
+| GET | `/api/v1/movies/search?q=&genre=&year_from=&year_to=&sort=&page=&size=` | 搜索，`sort` 可选 `score/hot/new/rating` |
+| GET | `/api/v1/movies/{subject_id}` | 详情（含相似 6 条、真实短评 6 条） |
 | GET | `/api/v1/movies/{subject_id}/similar?size=` | 相似影片 |
 | GET | `/api/v1/hot?size=` | 热度榜 |
+| GET | `/api/v1/genres?limit=` | 类型分布与片量 |
+| GET | `/api/v1/me/behaviors?limit=` | 我的评分/片单记录（需 Bearer） |
+| GET | `/img/{subject_id}` | 海报代理（服务端带豆瓣 Referer 取图并缓存） |
 | POST | `/api/v1/feedback` | 收藏/评分（需 Bearer） |
 | GET | `/api/v1/stats` · `/tasks` · `/eval/latest` | 运维观测 |
 | GET | `/api/v1/health` | 组件健康（MySQL / Redis / Hive） |
@@ -758,6 +761,18 @@ TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/v1/auth/guest | python3 -c "im
 UID=$(curl -s http://127.0.0.1:8000/api/v1/auth/me -H "Authorization: Bearer $TOKEN" | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['user_id'])")
 curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -m json.tool
 ```
+
+**海报为什么不能直连豆瓣**：豆瓣图床是 Referer 白名单，实测三种情况：
+
+| 请求头 | 结果 |
+|---|---|
+| `Referer: http://<你的域名>/` | `403` |
+| 不带 `Referer` | `418` |
+| `Referer: https://movie.douban.com/` | `200 image/jpeg` |
+
+所以 `<img src="https://img2.doubanio.com/...">` 在浏览器里一定失败（早期版本只剩渐变占位图就是这个原因）。
+现在统一走 `/img/{subject_id}`：API 带豆瓣 Referer 取图 → 原子写入 `data/posters/` → Nginx 再缓存 30 天，
+第二次访问完全不出网。想清缓存直接 `rm -rf data/posters/*`。
 
 ---
 
@@ -790,16 +805,17 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 | 速率 | 结果 |
 |---|---|
 | 0.3 req/s（3.3 秒/次） | 稳定，无失败 |
-| 0.8~1.0 req/s | 前 25~75 次正常，之后开始 400 |
+| 0.5 req/s（30 次/分钟） | 稳定，一轮 1700+ 次请求全通 |
+| 0.8~1.0 req/s | 前 35~75 次正常，之后开始 400 |
 | 3.0 req/s 及以上 | 立刻 400，并进入长时间封禁 |
 
-所以默认值取 `DOUBAN_QPS=0.5`、`DOUBAN_LIMIT=60`（一轮约 180 次请求、6~8 分钟）。
-程序已经做了三层保护，**不会让你的部署卡死**：
+所以默认值取 `DOUBAN_QPS=0.5`、`DOUBAN_LIMIT=1200`（一轮约 1900 次请求、1 小时左右，
+首次铺库跑一次即可，之后每天只补新增）。程序做了四层保护，**不会让你的部署卡死**：
 
-1. **自适应限速**：一旦收到 400 就自动把间隔翻倍（0.5→0.25→… req/s），成功后再慢慢回到基准；
-2. **识别 1309 立即停止**：不再无意义重试，避免越刷越封；
-3. **自动降级 MovieLens**：如果一上来就被限流，直接改用 GroupLens 公开数据集（1297 部 / 6.8 万评分），
-   并在终端打印明确提示，部署流程继续走完。
+1. **令牌桶限速**：基准 0.5 req/s，允许 5 个短突发，逼近配额上限但仍留余量；
+2. **命中 1309 原地冷却**：等 65 秒后继续同一个请求，整轮采集不会因此中断（最多连续冷却 6 次）；
+3. **冷却也救不回来就上抛**：交给 sync 决定降级到 MovieLens，并打印明确提示；
+4. **边采边落盘**：每 40 部写一次 TSV，中途断电也不会丢掉已采的部分。
 
 想稳定跑豆瓣，三个办法：
 
@@ -819,10 +835,10 @@ DATA_SOURCE=movielens
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DOUBAN_LIMIT` | `60` | 单轮采集多少部。受匿名 IP 配额限制，一次不要设太大 |
-| `DOUBAN_INTEREST_PAGES` | `2` | 每部抓多少页短评（50 条/页），决定评分矩阵密度 |
-| `DOUBAN_COLLECTIONS` | Top250 + 正在热映 + 热门 + 口碑榜 | 榜单来源，逗号分隔 |
-| `DOUBAN_QPS` | `0.8` | 基础速率，约 1.25 秒 1 次。超过 1 容易触发限流（见下文） |
+| `DOUBAN_LIMIT` | `1200` | 单轮采集多少部。700 部约 1 小时；想更快只能靠 `DOUBAN_QPS` 或 Cookie |
+| `DOUBAN_INTEREST_PAGES` | `2` | 每部抓多少页短评（50 条/页）。第一页不足 20 条时自动跳过第二页，省配额 |
+| `DOUBAN_COLLECTIONS` | Top250 + 高分榜 + 经典榜 + 热门 + 热映 + 口碑 + 实时热门 + 即将上映 | 榜单来源，逗号分隔。去重后约 1500 个候选 ID |
+| `DOUBAN_QPS` | `0.5` | 基础速率。超过 1 容易触发限流（见下文） |
 
 换更大的数据集：`MOVIELENS_URL` 改为 `https://files.grouplens.org/datasets/movielens/ml-25m.zip`（约 250 MB，2500 万条评分），同时把 `MOVIELENS_MIN_RATINGS` 从 20 调到 50~100，否则内存吃不住。
 
@@ -932,9 +948,9 @@ make test      # 单元测试
 |---|---|---|
 | `WEB_PORT` / `API_PORT` | 8080 / 8000 | 端口冲突，或只想对外暴露 8080 |
 | `DATA_SOURCE` | `douban` | 想换数据源才改；`douban` 与 `movielens` 都不需要 Key |
-| `DOUBAN_LIMIT` | 60 | 单轮采集量。调太高会触发 IP 限流（HTTP 400 / code 1309） |
+| `DOUBAN_LIMIT` | 1200 | 单轮采集量。按 0.5 req/s 算，1200 部约需 1.5 小时 |
 | `DOUBAN_INTEREST_PAGES` | 2 | 调高→评分矩阵更密→协同过滤更准，但抓取更慢 |
-| `DOUBAN_QPS` | 0.8 | 被限流（HTTP 400）时降到 0.5 以下 |
+| `DOUBAN_QPS` | 0.5 | 被限流（HTTP 400）时降到 0.3 |
 | `TMDB_API_KEY` | 空 | 完全可选，留空即跳过 |
 | `MOVIELENS_URL` | ml-latest-small | 换 `ml-25m.zip` 得更大评分矩阵 |
 | `MOVIELENS_MIN_RATINGS` | 20 | 内存紧张时调到 50~100 |

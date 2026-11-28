@@ -361,6 +361,14 @@ def get_similar(subject_id: str, limit: int = 10) -> list[dict[str, Any]]:
     return content_similar(subject_id, limit)
 
 
+ORDER_BY = {
+    "score": "score DESC, rating_count DESC",
+    "hot": "rating_count DESC, score DESC",
+    "new": "year DESC, rating_count DESC",
+    "rating": "rating_count DESC",
+}
+
+
 def search_movies(
     q: str | None = None,
     genre: str | None = None,
@@ -369,6 +377,7 @@ def search_movies(
     min_score: float | None = None,
     page: int = 1,
     size: int = 20,
+    sort: str = "score",
 ) -> dict[str, Any]:
     page = max(1, int(page or 1))
     size = max(1, min(int(size or 20), 100))
@@ -395,9 +404,10 @@ def search_movies(
     total_row = mysql.query_one(f"SELECT COUNT(*) AS cnt FROM movie_snapshot WHERE {clause}", params)
     total = int(total_row["cnt"]) if total_row else 0
     offset = (page - 1) * size
+    order = ORDER_BY.get((sort or "score").lower(), ORDER_BY["score"])
     rows = mysql.query(
         f"SELECT {MOVIE_FIELDS} FROM movie_snapshot WHERE {clause} "
-        "ORDER BY score DESC, rating_count DESC, title ASC LIMIT %s OFFSET %s",
+        f"ORDER BY {order}, title ASC LIMIT %s OFFSET %s",
         params + [size, offset],
     )
     return {
@@ -407,6 +417,74 @@ def search_movies(
         "size": size,
         "pages": (total + size - 1) // size if total else 0,
     }
+
+
+def get_reviews(subject_id: str, limit: int = 6) -> list[dict[str, Any]]:
+    """真实短评摘要，来自 DWD 层 user_rating.comment_digest。表不存在时静默返回空。"""
+    try:
+        rows = mysql.query(
+            "SELECT excerpt, useful_count, comment_time FROM movie_review "
+            "WHERE subject_id=%s ORDER BY useful_count DESC LIMIT %s",
+            (subject_id, limit),
+        )
+    except Exception:
+        return []
+    return [
+        {
+            "excerpt": str(row.get("excerpt") or ""),
+            "useful_count": int(row.get("useful_count") or 0),
+            "date": str(row.get("comment_time") or "")[:10],
+        }
+        for row in rows
+        if row.get("excerpt")
+    ]
+
+
+def genre_stats(limit: int = 14) -> list[dict[str, Any]]:
+    """类型分布，供发现页展示。片库只有千级，直接全表扫描后计数即可。"""
+    cached = get_json("meta:genres")
+    if isinstance(cached, list) and cached:
+        return cached[:limit]
+    rows = mysql.query("SELECT genres FROM movie_snapshot WHERE genres IS NOT NULL AND genres <> ''")
+    counter: dict[str, int] = {}
+    for row in rows:
+        for genre in split_multi(row.get("genres")):
+            genre = genre.strip()
+            if genre:
+                counter[genre] = counter.get(genre, 0) + 1
+    items = [{"name": name, "count": count} for name, count in sorted(counter.items(), key=lambda kv: -kv[1])]
+    try:
+        get_redis().setex("meta:genres", 600, json.dumps(items, ensure_ascii=False))
+    except Exception:
+        pass
+    return items[:limit]
+
+
+def list_behaviors(user_id: str, limit: int = 60) -> list[dict[str, Any]]:
+    rows = mysql.query(
+        "SELECT subject_id, action, value, act_date FROM app_behavior "
+        "WHERE user_id=%s ORDER BY id DESC LIMIT %s",
+        (user_id, limit),
+    )
+    if not rows:
+        return []
+    movies = get_movies_batch([str(row["subject_id"]) for row in rows])
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        subject_id = str(row["subject_id"])
+        if subject_id in seen:
+            continue
+        movie = movies.get(subject_id)
+        if not movie:
+            continue
+        seen.add(subject_id)
+        item = movie_to_item(movie, len(items) + 1, 0.0, str(row["action"]))
+        item["action"] = str(row["action"])
+        item["value"] = int(row["value"] or 0)
+        item["date"] = str(row["act_date"] or "")
+        items.append(item)
+    return items
 
 
 def save_behavior(user_id: str, subject_id: str, action: str, value: int) -> None:
@@ -471,7 +549,8 @@ def get_seen_ids(user_id: str) -> set[str]:
 
 def get_stats() -> dict[str, Any]:
     movie = mysql.query_one(
-        "SELECT COUNT(*) AS movies, COALESCE(SUM(rating_count),0) AS ratings FROM movie_snapshot"
+        "SELECT COUNT(*) AS movies, COALESCE(SUM(rating_count),0) AS ratings, "
+        "MAX(updated_at) AS updated_at FROM movie_snapshot"
     ) or {}
     users = mysql.query_one("SELECT COUNT(*) AS users FROM app_user") or {}
     tasks = mysql.query_one(
@@ -482,6 +561,7 @@ def get_stats() -> dict[str, Any]:
         "ratings": int(movie.get("ratings") or 0),
         "users": int(users.get("users") or 0),
         "task_runs_7d": int(tasks.get("runs") or 0),
+        "updated_at": str(movie["updated_at"]) if movie.get("updated_at") else None,
     }
 
 

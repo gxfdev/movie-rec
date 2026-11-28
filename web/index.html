@@ -1,50 +1,63 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="MovieRec 电影推荐系统 —— 基于 Hadoop + Hive 的智能推荐" />
-  <title>MovieRec · 发现下一部好电影</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>MovieRec · 电影推荐</title>
+<meta name="description" content="基于 Hadoop + Hive 数仓与协同过滤的电影推荐系统，数据来自豆瓣实时采集。">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header class="site-header">
-    <div class="header-inner">
-      <a class="brand" href="/" data-link>
-        <span class="brand-mark">M</span>
-        <span class="brand-text">Movie<span>Rec</span></span>
-      </a>
-      <nav class="nav">
-        <a href="/" data-link>发现</a>
-        <a href="/search" data-link>找电影</a>
-        <a href="/about" data-link>关于</a>
-      </nav>
-      <form class="header-search" id="header-search">
-        <input type="search" name="q" placeholder="搜索片名、导演、演员…" aria-label="搜索影片" />
-        <button type="submit" aria-label="搜索">⌕</button>
-      </form>
-      <div class="header-actions" id="header-actions"></div>
+
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="/" data-link>
+      <span class="brand-mark">M</span>
+      <span class="brand-name">MovieRec</span>
+    </a>
+
+    <nav class="nav">
+      <a href="/" data-link data-nav="/">首页</a>
+      <a href="/discover" data-link data-nav="/discover">发现</a>
+      <a href="/top" data-link data-nav="/top">榜单</a>
+    </nav>
+
+    <form class="global-search" id="global-search" role="search">
+      <input name="q" type="search" placeholder="搜索片名、导演、演员" autocomplete="off" aria-label="搜索">
+      <button type="submit" aria-label="搜索">
+        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+          <circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M12.8 12.8 17 17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </form>
+
+    <div class="topbar-actions" id="header-actions"></div>
+  </div>
+</header>
+
+<main id="app" class="wrap"></main>
+
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <div class="footer-col">
+      <div class="footer-brand">MovieRec</div>
+      <p>电影数据实时采集自豆瓣公开接口，经 HDFS + Hive 四层数仓加工后，由协同过滤与内容相似融合出推荐结果。</p>
+      <p class="footer-stat" data-stats></p>
     </div>
-  </header>
-
-  <main id="app" aria-live="polite">
-    <div class="loading"><div class="spinner"></div><p>正在加载…</p></div>
-  </main>
-
-  <footer class="site-footer">
-    <div>
-      <strong>MovieRec</strong> · Hadoop + Hive + Redis + FastAPI 驱动的电影推荐演示
+    <div class="footer-col footer-links">
+      <a href="/about" data-link>系统说明</a>
+      <a href="/docs" data-docs target="_blank" rel="noopener">API 文档</a>
+      <a href="https://github.com/gxfdev/movie-rec" target="_blank" rel="noopener">源码仓库</a>
     </div>
-    <div class="footer-links">
-      <a href="/api/v1/health" target="_blank" rel="noopener">API 健康</a>
-      <a href="/docs" target="_blank" rel="noopener">接口文档</a>
-    </div>
-  </footer>
+  </div>
+</footer>
 
-  <div id="modal-root"></div>
-  <div id="toast-root" class="toast-root"></div>
+<div id="modal-root"></div>
+<div id="toast-root" class="toasts" aria-live="polite"></div>
 
-  <script src="/app.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

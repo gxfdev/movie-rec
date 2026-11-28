@@ -26,7 +26,7 @@ from typing import Any
 
 from common.config import cfg, env, env_int, raw_dir, today_str
 from common.logging import get_logger, set_task
-from common.schema import CREDIT_FIELDS, MOVIE_FIELDS, RATING_FIELDS, write_tsv
+from common.schema import CREDIT_FIELDS, MOVIE_FIELDS, RATING_FIELDS, SEPARATOR, _sanitize, write_tsv
 from common.tasks import TaskRun, normalize_dt
 from common.webhdfs import WebHDFS
 from datasource import douban, movielens, tmdb
@@ -36,13 +36,59 @@ logger = get_logger("datasource.sync", component="crawler")
 SOURCES = ("douban", "movielens", "tmdb", "both")
 
 
+class TsvAppender:
+    """边采边写。豆瓣一轮要跑一小时以上，中途断掉不该丢掉已采的部分。"""
+
+    def __init__(self, path: Path, fields: tuple[str, ...]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.fields = fields
+        self.count = 0
+        self._fh = path.open("w", encoding="utf-8", newline="\n")
+
+    def write(self, rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            self._fh.write(SEPARATOR.join(_sanitize(row.get(field)) for field in self.fields) + "\n")
+            self.count += 1
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.flush()
+            self._fh.close()
+
+
+def _interest_items(client: douban.DoubanClient, subject_id: str, pages: int) -> list[dict[str, Any]]:
+    """抓取短评。第一页拿满才继续翻第二页——冷门片往往只有几条短评，
+    多翻一页纯属浪费本就很紧的 IP 配额。
+    """
+    first = client.interests(subject_id, start=0, count=50)
+    items = list(first.get("interests") or [])
+    for page in range(1, max(1, pages)):
+        if len(items) < 20:
+            break
+        try:
+            payload = client.interests(subject_id, start=page * 50, count=50)
+        except douban.DoubanRateLimited:
+            raise
+        except douban.DoubanError as exc:
+            logger.warning("短评 %s 第 %s 页失败：%s", subject_id, page + 1, exc)
+            break
+        batch = payload.get("interests") or []
+        if not batch:
+            break
+        items.extend(batch)
+    return items
+
+
 def _collect_douban(
     client: douban.DoubanClient,
     limit: int,
     interest_pages: int,
     crawl_time: str,
     collections: tuple[str, ...],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    appenders: dict[str, "TsvAppender"],
+    flush_every: int = 30,
+) -> tuple[int, int, int]:
     # 增量轮换：跳过已经采过的影片，让每日运行累积片库而不是重复抓同样的前 N 部
     skip_seen = (env("DOUBAN_SKIP_SEEN", "1") or "1").strip().lower() not in {"0", "false", "no"}
     exclude = douban.load_seen() if skip_seen else set()
@@ -54,38 +100,64 @@ def _collect_douban(
         subject_ids = client.iter_collection_ids(collections, limit=limit)
     logger.info("豆瓣本轮待采集 %s 部（历史已采 %s 部）", len(subject_ids), len(exclude))
 
-    movies: list[dict[str, Any]] = []
-    credits: list[dict[str, Any]] = []
-    ratings: list[dict[str, Any]] = []
+    movie_count = credit_count = rating_count = 0
+    pending_movies: list[dict[str, Any]] = []
+    pending_credits: list[dict[str, Any]] = []
+    pending_ratings: list[dict[str, Any]] = []
+    done_ids: list[str] = []
 
-    for index, subject_id in enumerate(subject_ids, start=1):
-        try:
-            payload = client.subject(subject_id)
-        except douban.DoubanRateLimited:
-            raise  # 限流必须上抛，否则会空转上千次
-        except douban.DoubanError as exc:
-            logger.warning("豆瓣影片 %s 详情跳过：%s", subject_id, exc)
-            continue
-        try:
-            movie_row, credit_rows = douban.to_ods_rows(payload, crawl_time)
-        except douban.DoubanError as exc:
-            logger.warning("豆瓣影片 %s 解析跳过：%s", subject_id, exc)
-            continue
-        movies.append(movie_row)
-        credits.extend(credit_rows)
+    def flush() -> None:
+        nonlocal movie_count, credit_count, rating_count
+        movie_count += len(pending_movies)
+        credit_count += len(pending_credits)
+        rating_count += len(pending_ratings)
+        if appenders:
+            appenders["movie"].write(pending_movies)
+            appenders["movie_credit"].write(pending_credits)
+            appenders["user_rating"].write(pending_ratings)
+        pending_movies.clear()
+        pending_credits.clear()
+        pending_ratings.clear()
 
-        if interest_pages > 0:
-            items = list(client.iter_interests(subject_id, pages=interest_pages))
-            if items:
-                ratings.extend(douban.interests_to_ratings(items, subject_id, crawl_time))
+    try:
+        for index, subject_id in enumerate(subject_ids, start=1):
+            try:
+                payload = client.subject(subject_id)
+            except douban.DoubanRateLimited:
+                raise  # 限流必须上抛，否则会空转上千次
+            except douban.DoubanError as exc:
+                logger.warning("豆瓣影片 %s 详情跳过：%s", subject_id, exc)
+                continue
+            try:
+                movie_row, credit_rows = douban.to_ods_rows(payload, crawl_time)
+            except douban.DoubanError as exc:
+                logger.warning("豆瓣影片 %s 解析跳过：%s", subject_id, exc)
+                continue
+            pending_movies.append(movie_row)
+            pending_credits.extend(credit_rows)
+            done_ids.append(subject_id)
 
-        if index % 25 == 0:
-            logger.info("豆瓣进度 %s/%s（评分 %s 条）", index, len(subject_ids), len(ratings))
+            if interest_pages > 0:
+                items = _interest_items(client, subject_id, interest_pages)
+                if items:
+                    pending_ratings.extend(douban.interests_to_ratings(items, subject_id, crawl_time))
 
-    logger.info("豆瓣采集完成：影片 %s 部、影人 %s 条、评分 %s 条", len(movies), len(credits), len(ratings))
-    if skip_seen:
-        douban.mark_seen([row["subject_id"] for row in movies])
-    return movies, credits, ratings
+            if index % flush_every == 0:
+                flush()
+                if skip_seen:
+                    douban.mark_seen(done_ids)
+                    done_ids.clear()
+            if index % 25 == 0:
+                logger.info("豆瓣进度 %s/%s（影片 %s、影人 %s、评分 %s）",
+                            index, len(subject_ids), movie_count + len(pending_movies),
+                            credit_count + len(pending_credits), rating_count + len(pending_ratings))
+    finally:
+        flush()
+        if skip_seen and done_ids:
+            douban.mark_seen(done_ids)
+
+    logger.info("豆瓣采集完成：影片 %s 部、影人 %s 条、评分 %s 条", movie_count, credit_count, rating_count)
+    return movie_count, credit_count, rating_count
 
 
 def _collect_tmdb(
@@ -170,6 +242,18 @@ def run(
     use_movielens = source in ("movielens", "both")
     use_tmdb = source in ("tmdb", "both")
 
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    target = Path(raw_dir()) / f"dt={dt}"
+    target.mkdir(parents=True, exist_ok=True)
+    files = {
+        "movie": (target / f"movie_{run_id}.tsv", movies, MOVIE_FIELDS),
+        "movie_credit": (target / f"movie_credit_{run_id}.tsv", credits, CREDIT_FIELDS),
+        "user_rating": (target / f"user_rating_{run_id}.tsv", ratings, RATING_FIELDS),
+    }
+
+    appenders: dict[str, TsvAppender] = {}
+    counts: dict[str, int] = {}
+
     if use_douban:
         client = douban.DoubanClient()
         try:
@@ -190,19 +274,30 @@ def run(
             use_movielens = True
         else:
             pages_n = douban.interest_pages() if interest_pages < 0 else interest_pages
+            appenders = {
+                name: TsvAppender(path, fields)
+                for name, (path, _rows, fields) in files.items()
+            }
             try:
-                movies, credits, ratings = _collect_douban(
+                movie_n, credit_n, rating_n = _collect_douban(
                     client,
-                    limit=limit or env_int("DOUBAN_LIMIT", int(cfg("datasource.douban.limit", 250))),
+                    limit=limit or env_int("DOUBAN_LIMIT", int(cfg("datasource.douban.limit", 1200))),
                     interest_pages=pages_n,
                     crawl_time=crawl_time,
                     collections=douban.collections_from_config(),
+                    appenders=appenders,
                 )
+                counts = {"movie": movie_n, "movie_credit": credit_n, "user_rating": rating_n}
             except douban.DoubanRateLimited as exc:
-                logger.error("采集过程中被限流，已获取 %s 部，保留现有数据：%s", len(movies), exc)
-                if not movies:
+                logger.error("采集过程中被限流，已落盘部分数据：%s", exc)
+                counts = {name: ap.count for name, ap in appenders.items()}
+                if not counts.get("movie"):
                     use_douban = False
                     use_movielens = True
+            finally:
+                for appender in appenders.values():
+                    appender.close()
+                appenders = {}
 
     if use_tmdb:
         api_key = env("TMDB_API_KEY", "") or ""
@@ -249,28 +344,20 @@ def run(
                     credits.extend(ml_credits)
                 ratings.extend(ml_ratings)
 
-    if not movies:
-        raise SystemExit(
-            "没有获取到任何影片数据。默认数据源 douban 不需要任何 Key，请检查网络可达性：\n"
-            "  curl -s 'https://m.douban.com/rexxar/api/v2/movie/1292052' | head -c 200"
-        )
-
-    valid = {row["subject_id"] for row in movies}
-    ratings = _filter_ratings(ratings, valid)
-
-    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    target = Path(raw_dir()) / f"dt={dt}"
-    target.mkdir(parents=True, exist_ok=True)
-
-    files = {
-        "movie": (target / f"movie_{run_id}.tsv", movies, MOVIE_FIELDS),
-        "movie_credit": (target / f"movie_credit_{run_id}.tsv", credits, CREDIT_FIELDS),
-        "user_rating": (target / f"user_rating_{run_id}.tsv", ratings, RATING_FIELDS),
-    }
-    counts: dict[str, int] = {}
-    for name, (path, rows, fields) in files.items():
-        counts[name] = write_tsv(path, rows, fields)
-        logger.info("落盘 %s -> %s (%s 行)", name, path, counts[name])
+    if counts.get("movie"):
+        logger.info("豆瓣数据已边采边落盘，跳过后置统一写盘")
+    else:
+        if not movies:
+            raise SystemExit(
+                "没有获取到任何影片数据。默认数据源 douban 不需要任何 Key，请检查网络可达性：\n"
+                "  curl -s 'https://m.douban.com/rexxar/api/v2/movie/1292052' | head -c 200"
+            )
+        valid = {row["subject_id"] for row in movies}
+        ratings = _filter_ratings(ratings, valid)
+        counts = {}
+        for name, (path, rows, fields) in files.items():
+            counts[name] = write_tsv(path, rows, fields)
+            logger.info("落盘 %s -> %s (%s 行)", name, path, counts[name])
 
     if upload:
         try:
@@ -278,7 +365,7 @@ def run(
         except Exception as exc:  # noqa: BLE001
             logger.warning("WebHDFS 不可用，数据保留在本地：%s", exc)
         else:
-            for name, (path, _, _) in files.items():
+            for name, (path, _rows, _fields) in files.items():
                 remote_dir = f"/warehouse/ods/{name}/dt={dt}"
                 try:
                     client_hdfs.ensure_dir(remote_dir)
