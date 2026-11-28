@@ -310,8 +310,15 @@ services:
       USER_HASH_SALT: ${USER_HASH_SALT}
       RAW_DIR: /raw
       LOG_DIR: /logs/crawler
-      # ---- 真实数据源 ----
-      DATA_SOURCE: ${DATA_SOURCE:-movielens}
+      # ---- 数据源（全部由代码直接抓取，无需任何 API Key）----
+      DATA_SOURCE: ${DATA_SOURCE:-douban}
+      # 豆瓣移动端公开接口（默认源）
+      DOUBAN_LIMIT: ${DOUBAN_LIMIT:-60}
+      DOUBAN_INTEREST_PAGES: ${DOUBAN_INTEREST_PAGES:-2}
+      DOUBAN_COLLECTIONS: ${DOUBAN_COLLECTIONS:-movie_top250,movie_showing,movie_hot_gaia,movie_weekly_best}
+      DOUBAN_QPS: ${DOUBAN_QPS:-0.5}
+      DOUBAN_COOKIE: ${DOUBAN_COOKIE:-}
+      # TMDB 为可选增强，留空即跳过
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       TMDB_LANGUAGE: ${TMDB_LANGUAGE:-zh-CN}
       TMDB_REGION: ${TMDB_REGION:-CN}

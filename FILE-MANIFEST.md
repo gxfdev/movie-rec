@@ -3,8 +3,8 @@
 `movie-rec/` 的文件索引：每个路径的角色、是否需要改动、关键实现点。
 **部署与运维步骤以 [README](README.md) 为准**，本文件只做索引。
 
-- 文件总数：**80**（不含 `.venv/`、`__pycache__/`、`.pytest_cache/`）
-- 代码规模：Python 33 个 / 5 441 行；HQL 3 个 / 509 行；Shell 9 个 / 410 行；Web 6 个 / 935 行；测试 7 个 / 364 行
+- 文件总数：**81**（不含 `.venv/`、`__pycache__/`、`.pytest_cache/`）
+- 代码规模：Python 34 个 / 6 117 行；HQL 3 个 / 509 行；Shell 9 个 / 410 行；Web 6 个 / 935 行；测试 7 个 / 470 行
 - 标记：**`[必改]`** 不填跑不起来 · **`[按需]`** 影响功能但不阻塞启动 · **`[勿动]`** 改了会破坏约定
 
 ---
@@ -30,11 +30,11 @@ movie-rec/
 │   ├── 03_ads_load.hql           26 行  staging → ADS
 │   └── mysql/init.sql           107 行  业务库建表 + 索引
 │
-├── app/                         Python 3.11，33 个文件 / 5 441 行
+├── app/                         Python 3.11，34 个文件 / 6 117 行
 │   ├── Dockerfile                55 行  构建上下文 = 仓库根
 │   ├── requirements.txt                  运行依赖（钉版本）
 │   ├── common/                  11 个 / 1 236 行
-│   ├── datasource/               4 个 /   667 行  TMDB + MovieLens
+│   ├── datasource/               5 个 / 1 340 行  豆瓣 + MovieLens + TMDB（前两个零 Key）
 │   ├── crawler/                  4 个 /   946 行  可选抓取源 + 调度器
 │   ├── etl/run.py                          ETL 入口
 │   ├── rec/                      5 个 / 1 415 行  features/model/train/warm_cache
@@ -72,9 +72,10 @@ movie-rec/
 | `app/common/webhdfs.py` | WebHDFS 两步 PUT（先 307，再写 DataNode），不能 `allow_redirects=True` |
 | `app/common/mysql.py` / `redis_client.py` | 连接池与 ping |
 | `app/common/security.py` | PBKDF2 口令哈希、JWT、`hash_user_identifier()`（SHA-256 取前 24 位） |
-| `app/datasource/tmdb.py` | TMDB v3 客户端，v3 Key / v4 Token 自动识别 |
+| `app/datasource/douban.py` | **默认数据源**。豆瓣移动端 rexxar 公开接口，无需 Key/Token；自适应限速、`code 1309` 限流识别、可选 `DOUBAN_COOKIE` |
+| `app/datasource/tmdb.py` | TMDB v3 客户端（可选增强），v3 Key / v4 Token 自动识别 |
 | `app/datasource/movielens.py` | 下载解压 → 过滤 → `links.csv` 的 `tmdbId/imdbId` 合并 |
-| `app/datasource/sync.py` | CLI：`--source movielens/tmdb/both`，写 TSV 并上传 HDFS |
+| `app/datasource/sync.py` | CLI：`--source douban/movielens/tmdb/both`（默认 douban）；豆瓣限流时自动降级到 MovieLens；写 TSV 并上传 HDFS |
 | `app/crawler/` | 可选豆瓣抓取：parser / run / scheduler（按 `DATA_SOURCE` 分发每日任务） |
 | `app/etl/run.py` | 执行 `02_etl.hql`，按 `dt` 幂等 |
 | `app/rec/train.py` | ItemCF + TF-IDF + 贝叶斯热度融合，写 staging → ADS → MySQL 快照 |
@@ -86,7 +87,7 @@ movie-rec/
 | 脚本 | 用途 |
 |---|---|
 | `quickstart.sh` | 方式一：构建镜像 → bootstrap → fetch → healthcheck（无 `.env` 时先生成模板并退出） |
-| `deploy.sh` | 方式二：生成 `.env`（随机口令）+ 换 GHCR 镜像 → pull → up → bootstrap → fetch → healthcheck。参数 `--owner/--source/--tmdb-key/--tag/--skip-data` |
+| `deploy.sh` | 方式二：生成 `.env`（随机口令）+ 换 GHCR 镜像 → pull → up → bootstrap → fetch → healthcheck。参数 `--owner/--source/--limit/--tmdb-key/--tag/--skip-data` |
 | `bootstrap.sh` | 起 HDFS → 建 `/warehouse` 目录 → 起 Hive → `01_schema.hql` → 起业务服务 |
 | `fetch_data.sh` | 同步真实数据 → 挂分区 → ETL → 训练 → 预热缓存 |
 | `load_partitions.sh` | 为 ODS / staging 外部表挂 `dt` 分区（目录存在才挂） |
@@ -110,8 +111,9 @@ movie-rec/
 |---|---|---|
 | `.env` | `MYSQL_ROOT_PASSWORD` `MYSQL_PASSWORD` `REDIS_PASSWORD` `JWT_SECRET` `USER_HASH_SALT` | 必改，`openssl rand -hex 16/32` 生成；`USER_HASH_SALT` 上线后不可换 |
 | `.env` | `APP_IMAGE` / `WEB_IMAGE` | 镜像部署时必须是 `ghcr.io/<owner>/movie-rec-{app,web}:<tag>` |
-| `.env` | `TMDB_API_KEY` | 用 TMDB 数据源时必填 |
-| `.env` | `DATA_SOURCE` | `movielens`（默认）/ `tmdb` / `both` / `crawler` |
+| `.env` | `TMDB_API_KEY` | **完全可选**。留空即跳过 TMDB，不影响豆瓣/MovieLens |
+| `.env` | `DOUBAN_COOKIE` | 可选。填浏览器 Cookie 可提高豆瓣限额；不填也能用 |
+| `.env` | `DATA_SOURCE` | `douban`（默认，零 Key）/ `movielens`（零 Key）/ `tmdb` / `both` / `crawler` |
 | `conf/app/config.yaml` | `rec.w_*`、`bayes_m/c`、`api.cache_ttl_*` | 调推荐效果与缓存策略 |
 
 ## 本地校验

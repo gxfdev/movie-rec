@@ -1,30 +1,38 @@
 #!/usr/bin/env bash
 # 拉取真实数据并跑通 采集→ETL→推荐→缓存 全链路（不含任何虚构/硬编码数据）
 #
+# 数据由代码直接抓取，**不需要任何 API Key**：
+#   默认 douban —— 豆瓣移动端公开接口，影片元数据 + 真实用户星级
+#   可选 movielens —— GroupLens 公开数据集（HTTP 直接下载）
+#   可选 tmdb —— 需 Key，仅在想要 TMDB 海报/多语言时使用
+#
 # 用法：
-#   bash scripts/fetch_data.sh                 # 默认 MovieLens 真实评分集
-#   bash scripts/fetch_data.sh 2026-11-28 tmdb # 指定日期 + TMDB（需 TMDB_API_KEY）
-#   bash scripts/fetch_data.sh "" both         # 两路合并：TMDB 元数据 + MovieLens 评分
+#   bash scripts/fetch_data.sh                      # 默认豆瓣，无需 Key
+#   bash scripts/fetch_data.sh 2026-11-28 movielens # 指定日期 + 数据源
+#   bash scripts/fetch_data.sh "" douban 500        # 采集 500 部
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DT="${1:-$(date +%F)}"
-SOURCE="${2:-${DATA_SOURCE:-movielens}}"
+SOURCE="${2:-${DATA_SOURCE:-douban}}"
+LIMIT="${3:-${DOUBAN_LIMIT:-60}}"
 
 if [ -f .env ]; then set -a; source .env; set +a; fi
 
 echo "[data] 1/5 同步真实数据 source=$SOURCE dt=$DT"
+
+if [ "$SOURCE" = "tmdb" ] && [ -z "${TMDB_API_KEY:-}" ]; then
+  echo "[data] 错误：source=tmdb 需要 TMDB_API_KEY，但你不需要这么做——"
+  echo "       默认源 douban 完全免费且无需注册：bash scripts/fetch_data.sh $DT douban"
+  exit 1
+fi
+
+EXTRA=()
 case "$SOURCE" in
-  tmdb)
-    if [ -z "${TMDB_API_KEY:-}" ]; then
-      echo "[data] 错误：source=tmdb 但未配置 TMDB_API_KEY。"
-      echo "       请到 https://www.themoviedb.org/settings/api 申请后写入 .env，"
-      echo "       或改用 'bash scripts/fetch_data.sh $DT movielens'（无需 Key）。"
-      exit 1
-    fi
-    ;;
+  douban|both) EXTRA=(--limit "$LIMIT") ;;
 esac
-docker compose run --rm crawler python -m datasource.sync --source "$SOURCE" --dt "$DT"
+
+docker compose run --rm crawler python -m datasource.sync --source "$SOURCE" --dt "$DT" "${EXTRA[@]}"
 
 echo "[data] 2/5 挂载 HDFS 分区"
 bash scripts/load_partitions.sh "$DT"

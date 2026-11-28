@@ -9,8 +9,7 @@ crawler:
   score_change_threshold: 0.01
   max_pages_per_run: 1200
   user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
-  # 抓取型数据源（可选）。默认推荐走 datasource 的 TMDB / MovieLens，
-  # 只有在你确认目标站点条款允许时才启用下面的种子。
+  # HTML 爬虫的种子页（DATA_SOURCE=crawler 时才启用，可选）
   seeds:
     - "https://movie.douban.com/top250"
     - "https://movie.douban.com/chart"
@@ -18,8 +17,22 @@ crawler:
   # 必须为 true：robots.txt 禁止的路径一律跳过
   respect_robots: true
 
-# 真实数据源（python -m datasource.sync）
+# 真实数据源（python -m datasource.sync，默认 douban，以下均无需 API Key）
 datasource:
+  # 豆瓣移动端公开接口（默认数据源）。零配置即可跑，无需注册、无需 Token。
+  douban:
+    # 匿名 IP 配额有限（实测约百次请求/轮），单次 60 部约 180 次请求、6~8 分钟。
+    # 每日运行会跳过已采过的影片，片库逐日累积；想一次入库更多就调高并耐心等，
+    # 或改用 DATA_SOURCE=movielens（1297 部/6.8 万评分，无配额限制）。
+    limit: 60
+    interest_pages: 2            # 每部影片抓多少页短评（50 条/页 → 约 100 条真实评分）
+    qps: 0.5                     # 约 1 请求 / 2 秒，限速友好
+    jitter_seconds: 0.8          # 随机抖动，避免规律流量
+    collections:                 # 榜单来源，合计约 600+ 部且每日变化
+      - movie_top250             # 豆瓣 Top250（长尾稳定库）
+      - movie_showing            # 正在热映（保证实时性）
+      - movie_hot_gaia           # 热门电影
+      - movie_weekly_best        # 一周口碑榜
   tmdb:
     language: zh-CN              # 有中文元数据时优先返回
     region: CN

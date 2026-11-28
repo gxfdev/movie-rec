@@ -9,7 +9,7 @@ if [ ! -f .env ]; then
   echo "[quickstart] 已生成 .env。"
   echo "[quickstart] 请先修改 MYSQL_ROOT_PASSWORD / MYSQL_PASSWORD / REDIS_PASSWORD /"
   echo "             JWT_SECRET / USER_HASH_SALT，然后重新执行本脚本。"
-  echo "[quickstart] 可选：填入 TMDB_API_KEY 启用实时榜单与海报；不填则使用 MovieLens 真实评分集。"
+  echo "[quickstart] 数据源默认 douban，由代码直接抓取，不需要任何 API Key。"
   exit 0
 fi
 
@@ -22,7 +22,7 @@ echo "[quickstart] 2/4 启动基础设施并初始化 HDFS / Hive"
 bash scripts/bootstrap.sh
 
 echo "[quickstart] 3/4 拉取真实数据并跑通流水线"
-bash scripts/fetch_data.sh "" "${DATA_SOURCE:-movielens}"
+bash scripts/fetch_data.sh "" "${DATA_SOURCE:-douban}"
 
 echo "[quickstart] 4/4 健康检查"
 bash scripts/healthcheck.sh

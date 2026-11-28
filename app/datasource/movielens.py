@@ -51,6 +51,45 @@ class MovieLensStats:
     users: int = 0
 
 
+def _download(url: str, dest: Path, timeout: int = 300) -> None:
+    """下载数据集。
+
+    两个兼容处理：
+    1. 优先用 requests（自带 certifi 根证书，避免 Windows/macOS 上的
+       `CERTIFICATE_VERIFY_FAILED`）。
+    2. 若走了系统代理但代理连不上（企业网/CI 常见），自动绕开代理重试一次。
+    """
+    headers = {"User-Agent": "MovieRec/1.0 (+https://grouplens.org/datasets/movielens/)"}
+    try:
+        import requests
+    except ImportError:  # pragma: no cover
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response, dest.open("wb") as fh:
+            while chunk := response.read(1 << 20):
+                fh.write(chunk)
+        return
+
+    def _stream(session: Any) -> None:
+        with session.get(url, headers=headers, timeout=timeout, stream=True) as response:
+            response.raise_for_status()
+            with dest.open("wb") as fh:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    if chunk:
+                        fh.write(chunk)
+
+    session = requests.Session()
+    try:
+        _stream(session)
+    except (requests.exceptions.ProxyError, requests.exceptions.SSLError) as exc:
+        logger.warning("直连失败（%s: %s），尝试绕开系统代理重试", type(exc).__name__, exc)
+        session.close()
+        session = requests.Session()
+        session.trust_env = False  # 忽略 HTTP_PROXY / HTTPS_PROXY
+        _stream(session)
+    finally:
+        session.close()
+
+
 def ensure_dataset(target: str | Path, url: str | None = None, force: bool = False) -> Path:
     """确保本地有可用的数据集目录，返回包含 movies.csv 的目录。"""
     target = Path(target)
@@ -68,13 +107,7 @@ def ensure_dataset(target: str | Path, url: str | None = None, force: bool = Fal
     target.mkdir(parents=True, exist_ok=True)
     archive = target / "movielens.zip"
     logger.info("下载 MovieLens 数据集 %s -> %s", url, archive)
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "MovieRec/1.0 (+https://grouplens.org/datasets/movielens/)"},
-    )
-    with urllib.request.urlopen(request, timeout=120) as response, archive.open("wb") as fh:
-        while chunk := response.read(1 << 20):
-            fh.write(chunk)
+    _download(url, archive)
     with zipfile.ZipFile(archive) as zf:
         zf.extractall(target)
     # 官方 zip 内层有一级目录，兼容两种布局

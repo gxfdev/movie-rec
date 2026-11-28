@@ -18,7 +18,7 @@
 | 存储 | Hadoop 3.2.1（1 NameNode + 1 DataNode，副本数 1） |
 | 数仓 | Hive 2.3.0，Metastore 独立部署在 PostgreSQL 上，ODS/DWD/DWS/ADS 四层 |
 | 计算 | Hive on MapReduce，`hive.exec.mode.local.auto=true` 本地模式，单机不开 YARN |
-| 数据源 | TMDB API v3（实时榜单/元数据）、GroupLens MovieLens（真实评分矩阵）、豆瓣页面（可选） |
+| 数据源 | **豆瓣移动端公开接口**（默认，零 Key）、GroupLens MovieLens（零 Key）、TMDB（可选增强） |
 | 推荐 | 贝叶斯加权热度 + ItemCF 余弦相似 + TF-IDF 内容相似，融合 0.6 / 0.3 / 0.1 |
 | 在线 | FastAPI + MySQL 8 + Redis 7.2 + Nginx 单页前端 |
 | 编排 | 12 个 Compose 服务：10 个常驻 + 2 个 `profiles: jobs` 一次性任务 |
@@ -50,7 +50,7 @@
 
 | 能力 | 实现方式 |
 |---|---|
-| 影片元数据入库 | TMDB API / MovieLens / 可选豆瓣页面 → 落 TSV → WebHDFS 写入 HDFS → Hive ODS 外部表 |
+| 影片元数据入库 | 豆瓣公开接口 / MovieLens → 落 TSV → WebHDFS 写入 HDFS → Hive ODS 外部表（全程无需 API Key） |
 | 清洗与建模 | `etl.run` 执行 `sql/02_etl.hql`，ODS → DWD（维度/事实）→ DWS（统计/画像），ORC + SNAPPY |
 | 每日可重复跑 | 全量按 `dt` 分区、`INSERT OVERWRITE` 幂等，同一 `dt` 重跑不会产生重复行 |
 | 个性化推荐 | `rec.train` 从 DWD 读评分矩阵，算 ItemCF + 内容相似 + 热度，写 `ads.rec_result` |
@@ -59,7 +59,7 @@
 | 冷启动 | 没有推荐结果的用户回落到热度榜，`reason=cold` |
 | 反馈闭环 | `/api/v1/feedback` 记录收藏/评分，下次计算时排除已看 |
 
-关于“实时”的准确说法：**取数是实时的（TMDB 每次同步拉当日榜单），推荐计算是离线批处理（默认每天 03:30）**。在线请求链路里没有 Hive，见 [2.2](#22-数据流水线)。
+关于“实时”的准确说法：**取数是实时的（每次同步都重新拉取豆瓣「正在热映 / 热门电影」当日榜单），推荐计算是离线批处理（默认每天 03:30）**。在线请求链路里没有 Hive，见 [2.2](#22-数据流水线)。
 
 ---
 
@@ -83,9 +83,9 @@
 
 ```mermaid
 flowchart LR
-  S1["TMDB API v3<br/>实时榜单/元数据"]
-  S2["GroupLens MovieLens<br/>真实评分矩阵"]
-  S3["豆瓣页面<br/>可选，默认关闭"]
+  S1["豆瓣公开接口<br/>默认 · 无需 Key"]
+  S2["GroupLens MovieLens<br/>备选 · 无需 Key"]
+  S3["TMDB API<br/>可选增强 · 需 Key"]
 
   SY["datasource.sync<br/>落 TSV 到 ./data/raw"]
 
@@ -233,6 +233,10 @@ sed -i "s|^USER_HASH_SALT=.*|USER_HASH_SALT=$(openssl rand -hex 16)|" .env
 | `JWT_SECRET` | 登录 Token 签名密钥，建议 ≥ 32 字符 |
 | `USER_HASH_SALT` | 用户标识哈希盐，**上线后不要再换**，换了历史评分的 `user_hash` 全部对不上 |
 
+> 数据源不需要任何额外配置。默认 `DATA_SOURCE=douban`，由代码直接抓取豆瓣移动端公开接口；
+> 没有账号、没有 Key、没有 Token。若该 IP 被豆瓣限流，程序会自动改用 MovieLens 公开数据集，
+> 部署不会因此失败（详见 [11 数据更新](#11-数据更新) 与 [13 排错](#13-排错)）。
+
 ### 4.2 一条命令启动
 
 ```bash
@@ -312,14 +316,18 @@ bash scripts/deploy.sh --owner gxfdev
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--owner` | 从 `git remote` 推断 | GitHub 用户名/组织名，**自动转小写**（GHCR 要求） |
-| `--source` | `movielens` | `movielens` / `tmdb` / `both` |
-| `--tmdb-key` | 空 | 用 TMDB 时必填 |
+| `--source` | `douban` | `douban` / `movielens` / `tmdb` / `both`，**前两个都不需要 Key** |
+| `--limit` | `60` | 豆瓣单轮采集影片数（受匿名 IP 配额限制，见 11 章） |
+| `--tmdb-key` | 空 | 只在 `--source tmdb/both` 时才需要 |
 | `--tag` | `latest` | 指定 `sha-xxxxxxx` 可锁定版本 |
 | `--skip-data` | 关 | 只起服务，不拉数据 |
 
 ```bash
-# 两路数据合并，效果最好（需 TMDB Key）
-bash scripts/deploy.sh --owner gxfdev --source both --tmdb-key <你的Key>
+# 默认就是豆瓣真实数据，不需要任何 Key
+bash scripts/deploy.sh --owner gxfdev
+
+# 采集 500 部（约 30 分钟）
+bash scripts/deploy.sh --owner gxfdev --limit 500
 
 # 锁定某个提交的镜像，先不灌数据
 bash scripts/deploy.sh --owner gxfdev --tag sha-abc1234 --skip-data
@@ -705,6 +713,11 @@ docker exec -i mr-hive-server beeline -u "jdbc:hive2://localhost:10000/default;a
 # 3. 接口可用
 curl -s "http://127.0.0.1:8000/api/v1/hot?size=3" | python3 -m json.tool
 curl -s "http://127.0.0.1:8000/api/v1/stats" | python3 -m json.tool
+
+# 4. 确认这批数据是哪个源抓的（detail_url 含 douban.com 即豆瓣源；
+#    若为空且片名是英文，说明豆瓣被限流、已自动降级到 MovieLens）
+docker exec -i mr-hive-server beeline -u "jdbc:hive2://localhost:10000/default;auth=noSasl" -n root \
+  -e "SELECT title, detail_url FROM ods.ods_movie WHERE dt='$(date +%F)' LIMIT 3"
 ```
 
 拿真实用户试个性化推荐：
@@ -752,19 +765,64 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 
 | 方式 | 命令 | 说明 |
 |---|---|---|
-| 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制 |
-| 手动全链路 | `bash scripts/fetch_data.sh "" both` | 参数 `<dt> <source>`，source = `movielens/tmdb/both` |
+| 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制。豆瓣源会跳过已采影片，**片库逐日累积**（进度记在 `data/state/douban_seen.txt`，删掉即重新开始） |
+| 手动全链路 | `bash scripts/fetch_data.sh` | 参数 `<dt> <source> <limit>`，默认豆瓣 |
 | 只重跑某阶段 | `bash scripts/rerun.sh etl 2026-11-28` | 阶段：`fetch / etl / rec / ads / cache` |
 | 外部 cron 托管 | `bash scripts/pipeline_daily.sh` | 挂分区 → ETL → 推荐 → 预热，日志写 `logs/pipeline_<dt>.log` |
 
-`.env` 里切换数据源：
+`.env` 里切换数据源。**全部由代码直接抓取，没有一个需要你去申请账号**：
 
 | `DATA_SOURCE` | 需要 Key | 得到什么 |
 |---|---|---|
-| `movielens`（默认） | 否 | 真实评分矩阵 + 影片元数据，直接可用 |
-| `tmdb` | 是 | 实时榜单、海报、多语言简介 |
-| `both` | 是 | TMDB 元数据 + MovieLens 评分，推荐效果最好 |
-| `crawler` | 否 | 走豆瓣页面（受 robots.txt 约束，限速 1 请求/3 秒） |
+| `douban`（默认） | **否** | 豆瓣移动端公开接口：影片元数据 + 真实用户星级，开箱即用 |
+| `movielens` | **否** | GroupLens 公开数据集，HTTP 直接下载 zip |
+| `tmdb` | 是 | TMDB 海报、多语言简介、全球榜单（可选增强） |
+| `both` | 是 | TMDB 元数据 + MovieLens 评分（两者用 tmdbId 对齐） |
+| `crawler` | 否 | 桌面版 HTML 爬虫。**不推荐**：详情页已启 JS 风控，见 [13 排错](#13-排错) |
+
+**关于豆瓣的匿名配额（重要，别踩坑）**：
+
+豆瓣这个接口是按**出口 IP** 限流的，超了返回 `HTTP 400` + `{"code": 1309, "msg": "subject_ip_rate_limit"}`。
+换 UA、换 Referer、加匿名 Cookie 都无效，只能等（实测 30 分钟左右自动解除）或降低速率。
+
+实测数据（单出口 IP）：
+
+| 速率 | 结果 |
+|---|---|
+| 0.3 req/s（3.3 秒/次） | 稳定，无失败 |
+| 0.8~1.0 req/s | 前 25~75 次正常，之后开始 400 |
+| 3.0 req/s 及以上 | 立刻 400，并进入长时间封禁 |
+
+所以默认值取 `DOUBAN_QPS=0.5`、`DOUBAN_LIMIT=60`（一轮约 180 次请求、6~8 分钟）。
+程序已经做了三层保护，**不会让你的部署卡死**：
+
+1. **自适应限速**：一旦收到 400 就自动把间隔翻倍（0.5→0.25→… req/s），成功后再慢慢回到基准；
+2. **识别 1309 立即停止**：不再无意义重试，避免越刷越封；
+3. **自动降级 MovieLens**：如果一上来就被限流，直接改用 GroupLens 公开数据集（1297 部 / 6.8 万评分），
+   并在终端打印明确提示，部署流程继续走完。
+
+想稳定跑豆瓣，三个办法：
+
+```bash
+# 1) 降低速率（最省事）
+DOUBAN_QPS=0.3
+
+# 2) 填自己浏览器的 Cookie（限额明显提高，仍然不需要注册 API）
+#    Chrome 打开 m.douban.com → F12 → Network → 任一请求 → 复制 Cookie 头
+DOUBAN_COOKIE=bid=xxxxx; dbcl2="xxxxx"
+
+# 3) 改用 MovieLens 做底库，豆瓣只做每日增量（片库大时推荐）
+DATA_SOURCE=movielens
+```
+
+豆瓣源的可调参数：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `DOUBAN_LIMIT` | `60` | 单轮采集多少部。受匿名 IP 配额限制，一次不要设太大 |
+| `DOUBAN_INTEREST_PAGES` | `2` | 每部抓多少页短评（50 条/页），决定评分矩阵密度 |
+| `DOUBAN_COLLECTIONS` | Top250 + 正在热映 + 热门 + 口碑榜 | 榜单来源，逗号分隔 |
+| `DOUBAN_QPS` | `0.8` | 基础速率，约 1.25 秒 1 次。超过 1 容易触发限流（见下文） |
 
 换更大的数据集：`MOVIELENS_URL` 改为 `https://files.grouplens.org/datasets/movielens/ml-25m.zip`（约 250 MB，2500 万条评分），同时把 `MOVIELENS_MIN_RATINGS` 从 20 调到 50~100，否则内存吃不住。
 
@@ -823,7 +881,9 @@ make test      # 单元测试
 | `/api/v1/recommend` 返回 50302 | 推荐结果没生成：`bash scripts/fetch_data.sh` 或 `scripts/rerun.sh rec <dt>` |
 | 推荐全是 `reason=cold` | 该用户不在评分矩阵里。换成 `dwd.fact_user_rating` 中真实存在的 `user_hash` |
 | 前端能开但列表空 | `/api/v1/health` 看 MySQL / Redis 是否 down；再看 `docker compose logs api` |
-| `fetch_data.sh` 报 `未配置 TMDB_API_KEY` | `source=tmdb` 但没填 Key。改用 `movielens`，或填 Key 后重启 crawler |
+| 豆瓣同步报 `HTTP 400` | **这不是接口坏了，是限流**。rexxar 接口超速时返回 400 而非 429。代码会自动降速重试；持续出现就把 `DOUBAN_QPS` 调到 `0.5` 或更低 |
+| 豆瓣同步大量 `HTTP 400` 且降速无效 | 出口 IP 被临时限制，等 10~30 分钟再跑，或换一条出口网络 |
+| `fetch_data.sh` 报需要 `TMDB_API_KEY` | 你显式指定了 `--source tmdb`。不需要 TMDB 就用默认 `douban`，它不要 Key |
 | 拉镜像 401 unauthorized | GHCR 私有包：`docker login ghcr.io`，或把包可见性改 public |
 | 构建时 `libgomp.so.1 not found` | 换了自定义基础镜像，缺 `libgomp1` |
 | 改了口令但服务连不上 | MySQL / Redis 口令**仅首次创建数据卷时生效**。要改需 `docker compose down -v` 重建（数据会丢） |
@@ -832,15 +892,23 @@ make test      # 单元测试
 
 ## 14 数据来源与许可
 
-| 源 | 条款 | 注意 |
-|---|---|---|
-| TMDB API | [TMDB Terms](https://www.themoviedb.org/documentation/api/terms-of-use) | 需保留 “This product uses the TMDB API but is not endorsed or certified by TMDB.” 声明；海报按 TMDB 规定使用 |
-| GroupLens MovieLens | [GroupLens 使用条款](https://grouplens.org/datasets/movielens/) | 仅限研究/教育用途，不得商用，不得尝试反匿名化用户 |
-| 豆瓣页面 | 站点服务条款 + robots.txt | 项目默认 `respect_robots: true`、限速 1 请求/3 秒；商用请自行取得授权 |
+**没有任何数据源需要你去注册或申请 Key**，全部由代码在运行时直接抓取。
+
+| 源 | 获取方式 | 需要 Key | 条款与注意 |
+|---|---|---|---|
+| 豆瓣（默认） | `m.douban.com/rexxar/api/v2/*` 公开接口 | **否** | 受站点服务条款约束。代码内置自适应限速（基准 1.25 秒/次，被限流自动降速）。**仅限个人学习/研究，商用请自行取得授权** |
+| GroupLens MovieLens | `files.grouplens.org` 直接下 zip | **否** | 仅限研究/教育用途，不得商用，不得尝试反匿名化用户 |
+| TMDB（可选） | REST API | 是，[免费申请](https://www.themoviedb.org/settings/api) | 需保留 “This product uses the TMDB API but is not endorsed or certified by TMDB.” 声明 |
+
+关于豆瓣接口的三点说明：
+
+1. 用的是豆瓣移动版 Web 自己在用的公开 JSON 端点 —— 不需要登录态、不需要 Cookie、不需要 Token。
+2. **桌面版 HTML 页面已抓不动**：`movie.douban.com/subject/xxx/` 现在返回 JS 挑战页（约 2.9 KB 空壳，标题只显示“豆瓣”），`requests` 拿到的 HTML 里没有片名。所以 `DATA_SOURCE=crawler` 这条 HTML 路径默认关闭，只在你有额外手段（如真实浏览器）时才值得启用。
+3. 影片主键用豆瓣原生 `subject_id`，与 TMDB 的 ID 是两套体系，**不能混用**，因此不提供“豆瓣 + TMDB 合并”模式。需要评分驱动的推荐时，单独跑 `douban` 或 `movielens` 即可。
 
 仓库内**不包含**任何影片数据、评分数据或虚构样例数据。所有数据在部署时从上述来源实时拉取，`data/`、`logs/` 已在 `.gitignore` 中。
 
-`docs/01-需求文档.md`、`docs/02-部署文档.md` 是立项期的设计与部署规划，作为设计依据保留。实现上数据源已从“单一豆瓣爬虫”扩展为 TMDB / MovieLens / 爬虫三路，**以本 README 为准**；存储设计、字段定义、推荐公式、端口规划等章节仍然有效。
+`docs/01-需求文档.md`、`docs/02-部署文档.md` 是立项期的设计与部署规划，作为设计依据保留。实现上数据源已演进为“豆瓣公开接口（默认）+ MovieLens（备选）+ TMDB（可选增强）”，**以本 README 为准**；存储设计、字段定义、推荐公式、端口规划等章节仍然有效。
 
 ---
 
@@ -863,14 +931,17 @@ make test      # 单元测试
 | 变量 | 默认 | 何时改 |
 |---|---|---|
 | `WEB_PORT` / `API_PORT` | 8080 / 8000 | 端口冲突，或只想对外暴露 8080 |
-| `DATA_SOURCE` | movielens | 要实时榜单/海报就换 `both`（需 Key） |
-| `TMDB_API_KEY` | 空 | 用 TMDB 时必填 |
+| `DATA_SOURCE` | `douban` | 想换数据源才改；`douban` 与 `movielens` 都不需要 Key |
+| `DOUBAN_LIMIT` | 60 | 单轮采集量。调太高会触发 IP 限流（HTTP 400 / code 1309） |
+| `DOUBAN_INTEREST_PAGES` | 2 | 调高→评分矩阵更密→协同过滤更准，但抓取更慢 |
+| `DOUBAN_QPS` | 0.8 | 被限流（HTTP 400）时降到 0.5 以下 |
+| `TMDB_API_KEY` | 空 | 完全可选，留空即跳过 |
 | `MOVIELENS_URL` | ml-latest-small | 换 `ml-25m.zip` 得更大评分矩阵 |
 | `MOVIELENS_MIN_RATINGS` | 20 | 内存紧张时调到 50~100 |
 | `APP_IMAGE` / `WEB_IMAGE` | 本地 tag | GHCR 部署时必须是 `ghcr.io/<owner>/movie-rec-{app,web}:<tag>` |
 | `TZ` | Asia/Shanghai | |
 | `NN_MEM` `DN_MEM` `HS2_MEM` `MS_MEM` `PG_MEM` `MYSQL_MEM` `REDIS_MEM` `API_MEM` `JOB_MEM` | 1.5g / 2g / 2.5g / 768m / 512m / 1g / 512m / 768m / 1g | 8 GB 机器整体按 0.6 比例下调，`HS2_MEM` 不低于 1.5g |
-| `CRAWL_QPS` / `CRAWL_MAX_PAGES` | 0.33 / 1200 | 仅抓取型数据源生效 |
+| `CRAWL_QPS` / `CRAWL_MAX_PAGES` | 0.33 / 1200 | 仅 `DATA_SOURCE=crawler`（HTML 爬虫）生效 |
 
 ### A.3 配置文件
 

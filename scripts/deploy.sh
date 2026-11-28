@@ -4,7 +4,8 @@
 #
 # 用法：
 #   bash scripts/deploy.sh --owner <你的GitHub用户名>
-#   bash scripts/deploy.sh --owner gxfdev --source both --tmdb-key xxxx
+#   bash scripts/deploy.sh --owner gxfdev --source movielens
+#   bash scripts/deploy.sh --owner gxfdev --limit 500
 #   bash scripts/deploy.sh --owner gxfdev --skip-data
 #
 # 做的事：生成 .env（随机口令）→ 拉镜像 → 启动 → 初始化 HDFS/Hive
@@ -14,20 +15,22 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OWNER="${GHCR_OWNER:-}"
-SOURCE="${DATA_SOURCE:-movielens}"
+SOURCE="${DATA_SOURCE:-douban}"
 TMDB_KEY="${TMDB_API_KEY:-}"
+LIMIT="${DOUBAN_LIMIT:-60}"
 SKIP_DATA=0
 TAG="${IMAGE_TAG:-latest}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --owner)     OWNER="${2:-}"; shift 2 ;;
-    --source)    SOURCE="${2:-movielens}"; shift 2 ;;
+    --source)    SOURCE="${2:-douban}"; shift 2 ;;
     --tmdb-key)  TMDB_KEY="${2:-}"; shift 2 ;;
+    --limit)     LIMIT="${2:-60}"; shift 2 ;;
     --tag)       TAG="${2:-latest}"; shift 2 ;;
     --skip-data) SKIP_DATA=1; shift ;;
     -h|--help)
-      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "未知参数：$1"; exit 1 ;;
   esac
@@ -75,6 +78,7 @@ fi
 sed -i "s|^APP_IMAGE=.*|APP_IMAGE=ghcr.io/${OWNER}/movie-rec-app:${TAG}|" .env
 sed -i "s|^WEB_IMAGE=.*|WEB_IMAGE=ghcr.io/${OWNER}/movie-rec-web:${TAG}|" .env
 [ -n "$TMDB_KEY" ] && sed -i "s|^TMDB_API_KEY=.*|TMDB_API_KEY=${TMDB_KEY}|" .env
+sed -i "s|^DOUBAN_LIMIT=.*|DOUBAN_LIMIT=${LIMIT}|" .env
 sed -i "s|^DATA_SOURCE=.*|DATA_SOURCE=${SOURCE}|" .env
 
 set -a; source .env; set +a

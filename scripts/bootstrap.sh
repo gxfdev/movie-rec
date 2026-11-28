@@ -61,5 +61,5 @@ wait_healthy api 180
 wait_healthy web 120
 
 log "5/5 初始化完成"
-echo "下一步：bash scripts/fetch_data.sh   # 拉取真实数据（MovieLens/TMDB）并跑通全链路"
+echo "下一步：bash scripts/fetch_data.sh   # 拉取真实数据（默认豆瓣，无需 API Key）并跑通全链路"
 echo "或：  bash scripts/healthcheck.sh  # 全栈健康检查"

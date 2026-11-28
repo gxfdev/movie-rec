@@ -1,10 +1,11 @@
 """数据更新定时调度（常驻容器）。
 
-按 `.env` 的 `DATA_SOURCE` 决定每天跑什么：
-  movielens / tmdb / both -> python -m datasource.sync --source <值>
-  crawler                 -> python -m crawler.run --mode incremental（豆瓣抓取，需自行确认合规）
+按 `.env` 的 `DATA_SOURCE` 决定每天跑什么（默认 douban，**不需要任何 API Key**）：
+  douban / movielens / tmdb / both -> python -m datasource.sync --source <值>
+  crawler                          -> python -m crawler.run --mode incremental（桌面版 HTML 爬虫，可选）
 
 时间由 CRAWL_CRON_HOUR / CRAWL_CRON_MINUTE 控制，默认每天 03:30。
+立即执行一次：CRAWL_RUN_NOW=1（或 docker compose restart crawler 前设置）。
 """
 
 from __future__ import annotations
@@ -22,9 +23,11 @@ from common.logging import get_logger, set_task
 
 logger = get_logger("crawler.scheduler", component="crawler")
 
+DEFAULT_SOURCE = "douban"
+
 
 def _command(dt: str) -> list[str]:
-    source = (env("DATA_SOURCE", "movielens") or "movielens").strip().lower()
+    source = (env("DATA_SOURCE", DEFAULT_SOURCE) or DEFAULT_SOURCE).strip().lower()
     if source == "crawler":
         return [sys.executable, "-m", "crawler.run", "--mode", "incremental", "--dt", dt]
     return [sys.executable, "-m", "datasource.sync", "--source", source, "--dt", dt]
@@ -53,7 +56,7 @@ def main() -> None:
     scheduler.add_job(run_once, "cron", hour=hour, minute=minute, id="daily_sync", max_instances=1)
     scheduler.start()
     logger.info("data scheduler started at %02d:%02d, source=%s", hour, minute,
-                env("DATA_SOURCE", "movielens"))
+                env("DATA_SOURCE", DEFAULT_SOURCE))
 
     if os.getenv("CRAWL_RUN_NOW", "").lower() in {"1", "true", "yes"}:
         run_once()
