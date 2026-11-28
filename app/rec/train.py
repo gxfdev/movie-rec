@@ -201,6 +201,7 @@ def _item_payload(
         "reason": reason,
         "genres": movie.get("genres") or [],
         "rating": movie.get("rating"),
+        "rating_count": movie.get("rating_count"),
         "cover_url": movie.get("cover_url") or "",
     }
     if similarity is not None:

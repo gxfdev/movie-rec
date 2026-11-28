@@ -137,7 +137,9 @@
   function cardHtml(movie, options) {
     options = options || {};
     var score = scoreText(movie.rating);
-    var sub = metaLine(movie);
+    // 卡片窄，年份 + 类型比「年份 · 地区 · 片长」更稳，不会被省略号切成半个分隔符
+    var sub = [movie.year, (movie.genres || []).slice(0, 2).join(' ')]
+      .filter(Boolean).join(' · ');
     var genres = (movie.genres || []).slice(0, 2).join(' ');
     return '<a class="card" href="/movie/' + encodeURIComponent(movie.subject_id) + '" data-link>' +
       '<div class="thumb">' + imgTag(movie) +
@@ -592,8 +594,8 @@
       '</div>' +
       '<div class="score-meta">' + esc(countText(movie.rating_count) || '豆瓣评分') +
       (movie.duration_min ? '<br>' + movie.duration_min + ' 分钟' : '') + '</div>' +
-      '<div style="margin-left:auto;text-align:right">' +
-      '<div style="font-size:12px;color:var(--ink-3);margin-bottom:6px">我的评分</div>' +
+      '<div class="my-score">' +
+      '<div class="my-score-label">我的评分</div>' +
       '<div class="stars" id="stars">' + [1, 2, 3, 4, 5].map(function (n) {
         return '<button class="star" data-value="' + n + '" title="' + n + ' 星">★</button>';
       }).join('') + '</div></div>' +

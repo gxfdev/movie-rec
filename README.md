@@ -783,6 +783,7 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 | 自动 | 无需操作 | `mr-crawler` 每天 03:30 执行一次，时间由 `CRAWL_CRON_HOUR` / `CRAWL_CRON_MINUTE` 控制。豆瓣源会跳过已采影片，**片库逐日累积**（进度记在 `data/state/douban_seen.txt`，删掉即重新开始） |
 | 手动全链路 | `bash scripts/fetch_data.sh` | 参数 `<dt> <source> <limit>`，默认豆瓣 |
 | 只重跑某阶段 | `bash scripts/rerun.sh etl 2026-11-28` | 阶段：`fetch / etl / rec / ads / cache` |
+| 补海报与长简介 | `docker compose run --rm --entrypoint python crawler -m datasource.backfill_intro --dt 2026-11-28` | 榜单卡片不带图，靠移动端 HTML 的 `og:image` 逐部补齐（1 部 1 次请求） |
 | 外部 cron 托管 | `bash scripts/pipeline_daily.sh` | 挂分区 → ETL → 推荐 → 预热，日志写 `logs/pipeline_<dt>.log` |
 
 `.env` 里切换数据源。**全部由代码直接抓取，没有一个需要你去申请账号**：
@@ -797,48 +798,57 @@ curl -s "http://127.0.0.1:8000/api/v1/recommend?user_id=$UID&size=5" | python3 -
 
 **关于豆瓣的匿名配额（重要，别踩坑）**：
 
-豆瓣这个接口是按**出口 IP** 限流的，超了返回 `HTTP 400` + `{"code": 1309, "msg": "subject_ip_rate_limit"}`。
-换 UA、换 Referer、加匿名 Cookie 都无效，只能等（实测 30 分钟左右自动解除）或降低速率。
+豆瓣按**出口 IP** 限流，超了返回 `HTTP 400` + `{"code": 1309, "msg": "subject_ip_rate_limit"}`。
+换 UA、换 Referer、加匿名 Cookie 都无效。但**三类接口的严苛程度差得很远**，这是实测结论：
 
-实测数据（单出口 IP）：
+| 接口 | 用途 | 实测状态 |
+|---|---|---|
+| `subject_collection/{name}/items` | 榜单卡片 | 宽松。Top250 一次 `count=250` 直接给 250 部；高分榜/经典榜一次 50 部 |
+| `movie/{id}/interests` | 用户短评（真实星级） | 正常，每部 1~2 页 × 50 条随便抓 |
+| `movie/{id}` | 影片详情（长简介/片长/别名） | **极严**，匿名 IP 基本一开口就 1309 |
 
-| 速率 | 结果 |
+所以采集改成了三段，把最贵的接口绕开：
+
+1. **榜单卡片批量入库**：一次请求 250 部，卡片里已经带着片名、年份、地区、类型、
+   导演、主演、豆瓣评分、评价人数。8 个榜单 33 次请求就拿到 **970 部**，
+   整个过程 20 秒，落盘后立刻能跑 ETL。
+2. **热门片抓短评**：按评价人数取前 `DOUBAN_DETAIL_LIMIT` 部，每部 2 页短评
+   （约 100 条真实星级），这是协同过滤的原料。200 部约 400 次请求、40 分钟。
+3. **HTML 补全海报与长简介**：非 Top250 的榜单卡片**根本不带图**（`cover_url`/`pic`/`photos`
+   全空），而移动端 HTML 的 `<meta property="og:image">` 和 `<meta name="description">`
+   两样都有。用 `python -m datasource.backfill_intro` 逐部补，1 部 1 次请求。
+
+实测配额（单出口 IP，2026-11）：
+
+| 现象 | 数据 |
 |---|---|
-| 0.3 req/s（3.3 秒/次） | 稳定，无失败 |
-| 0.5 req/s（30 次/分钟） | 稳定，一轮 1700+ 次请求全通 |
-| 0.8~1.0 req/s | 前 35~75 次正常，之后开始 400 |
-| 3.0 req/s 及以上 | 立刻 400，并进入长时间封禁 |
+| 一个窗口内可用请求数 | 约 40~50 次 |
+| 触发 1309 后恢复时间 | 7~10 分钟（连续触发会更久） |
+| 0.3 req/s 持续请求 | 第 40 次左右开始 400 |
+| 3.0 req/s | 立刻 400，且封禁时间明显变长 |
 
-所以默认值取 `DOUBAN_QPS=0.5`、`DOUBAN_LIMIT=1200`（一轮约 1900 次请求、1 小时左右，
-首次铺库跑一次即可，之后每天只补新增）。程序做了四层保护，**不会让你的部署卡死**：
+**瓶颈是窗口配额，不是瞬时速率**——把 `DOUBAN_QPS` 从 1.0 降到 0.3 只是让请求更平滑，
+总量不会变多。程序做了五层保护，**不会让部署卡死**：
 
-1. **令牌桶限速**：基准 0.5 req/s，允许 5 个短突发，逼近配额上限但仍留余量；
-2. **命中 1309 原地冷却**：等 65 秒后继续同一个请求，整轮采集不会因此中断（最多连续冷却 6 次）；
-3. **冷却也救不回来就上抛**：交给 sync 决定降级到 MovieLens，并打印明确提示；
-4. **边采边落盘**：每 40 部写一次 TSV，中途断电也不会丢掉已采的部分。
-
-想稳定跑豆瓣，三个办法：
-
-```bash
-# 1) 降低速率（最省事）
-DOUBAN_QPS=0.3
-
-# 2) 填自己浏览器的 Cookie（限额明显提高，仍然不需要注册 API）
-#    Chrome 打开 m.douban.com → F12 → Network → 任一请求 → 复制 Cookie 头
-DOUBAN_COOKIE=bid=xxxxx; dbcl2="xxxxx"
-
-# 3) 改用 MovieLens 做底库，豆瓣只做每日增量（片库大时推荐）
-DATA_SOURCE=movielens
-```
+1. **令牌桶限速**：默认 0.3 req/s，允许 3 个短突发；
+2. **按接口类型分配冷却预算**：榜单 100 次、短评 30 次、详情 **0 次**。
+   详情被掐就整轮放弃补详情，绝不为了它空转几小时（早期版本就吃过这个亏：
+   `ping()` 走的是详情接口，一启动就卡在冷却里，日志全是 cooldown）；
+3. **命中 1309 原地冷却 180 秒**后重试同一请求，整轮采集不中断；
+4. **边采边传**：每 200 部落盘并上传 HDFS，随时可以拿当时的数据跑 ETL；
+5. **彻底不行才降级 MovieLens**：榜单接口冷却 100 次仍失败才切换。
 
 豆瓣源的可调参数：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DOUBAN_LIMIT` | `1200` | 单轮采集多少部。700 部约 1 小时；想更快只能靠 `DOUBAN_QPS` 或 Cookie |
-| `DOUBAN_INTEREST_PAGES` | `2` | 每部抓多少页短评（50 条/页）。第一页不足 20 条时自动跳过第二页，省配额 |
-| `DOUBAN_COLLECTIONS` | Top250 + 高分榜 + 经典榜 + 热门 + 热映 + 口碑 + 实时热门 + 即将上映 | 榜单来源，逗号分隔。去重后约 1500 个候选 ID |
-| `DOUBAN_QPS` | `0.5` | 基础速率。超过 1 容易触发限流（见下文） |
+| `DOUBAN_LIMIT` | `2000` | 榜单卡片上限。8 个榜单去重后实际约 970~1200 部 |
+| `DOUBAN_DETAIL_LIMIT` | `200` | 抓短评（并尝试补详情）的影片数，按评价人数取前 N；`0` 表示只入卡片 |
+| `DOUBAN_INTEREST_PAGES` | `2` | 每部抓多少页短评（50 条/页）。第一页不足 20 条时自动跳过第二页 |
+| `DOUBAN_COLLECTIONS` | Top250 + 高分榜 + 经典榜 + 热门 + 热映 + 口碑 + 实时热门 + 即将上映 | 榜单来源，逗号分隔 |
+| `DOUBAN_QPS` | `0.3` | 稳态速率。调高只会更快撞上窗口配额 |
+| `DOUBAN_COOLDOWN_SECONDS` | `180` | 命中 1309 后冷却多久再试 |
+| `DOUBAN_MAX_COOLDOWNS` | `100` | 榜单接口连续冷却多少次后放弃并降级 |
 
 换更大的数据集：`MOVIELENS_URL` 改为 `https://files.grouplens.org/datasets/movielens/ml-25m.zip`（约 250 MB，2500 万条评分），同时把 `MOVIELENS_MIN_RATINGS` 从 20 调到 50~100，否则内存吃不住。
 

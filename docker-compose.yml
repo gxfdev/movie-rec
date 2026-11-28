@@ -326,10 +326,15 @@ services:
       # ---- 数据源（全部由代码直接抓取，无需任何 API Key）----
       DATA_SOURCE: ${DATA_SOURCE:-douban}
       # 豆瓣移动端公开接口（默认源）
-      DOUBAN_LIMIT: ${DOUBAN_LIMIT:-1200}
+      DOUBAN_LIMIT: ${DOUBAN_LIMIT:-2000}
       DOUBAN_INTEREST_PAGES: ${DOUBAN_INTEREST_PAGES:-2}
+      # 榜单一次给 250 部，详情补全按评分人数取前 N 部
+      DOUBAN_DETAIL_LIMIT: ${DOUBAN_DETAIL_LIMIT:-200}
+      # 匿名 IP 一个窗口约 40 次请求，命中 1309 就原地冷却重试，不轻易降级
+      DOUBAN_COOLDOWN_SECONDS: ${DOUBAN_COOLDOWN_SECONDS:-180}
+      DOUBAN_MAX_COOLDOWNS: ${DOUBAN_MAX_COOLDOWNS:-100}
       DOUBAN_COLLECTIONS: ${DOUBAN_COLLECTIONS:-movie_top250,movie_score,movie_classic,movie_hot_gaia,movie_showing,movie_weekly_best,movie_real_time_hotest,movie_soon}
-      DOUBAN_QPS: ${DOUBAN_QPS:-0.45}
+      DOUBAN_QPS: ${DOUBAN_QPS:-0.3}
       DOUBAN_COOKIE: ${DOUBAN_COOKIE:-}
       # TMDB 为可选增强，留空即跳过
       TMDB_API_KEY: ${TMDB_API_KEY:-}

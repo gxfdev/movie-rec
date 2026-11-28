@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -144,9 +145,14 @@ class DoubanClient:
     _limiter: RateLimiter = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        qps = env_float("DOUBAN_QPS", float(cfg("datasource.douban.qps", 0.45)))
+        qps = env_float("DOUBAN_QPS", float(cfg("datasource.douban.qps", 0.3)))
         jitter = env_float("DOUBAN_JITTER", float(cfg("datasource.douban.jitter_seconds", 0.6)))
-        self.max_cooldowns = env_int("DOUBAN_MAX_COOLDOWNS", self.max_cooldowns)
+        self.max_cooldowns = env_int(
+            "DOUBAN_MAX_COOLDOWNS", int(cfg("datasource.douban.max_cooldowns", self.max_cooldowns))
+        )
+        self.cooldown_seconds = env_float(
+            "DOUBAN_COOLDOWN_SECONDS", float(cfg("datasource.douban.cooldown_seconds", self.cooldown_seconds))
+        )
         self._session = requests.Session()
         headers = {
             "User-Agent": self.user_agent,
@@ -158,6 +164,7 @@ class DoubanClient:
             headers["Cookie"] = self.cookie.strip()
         self._session.headers.update(headers)
         self._limiter = RateLimiter(qps, jitter)
+        self._blocked: set[str] = set()
         logger.info(
             "豆瓣客户端就绪：base=%.2f req/s，cookie=%s",
             qps, "已配置（限额更高）" if self.cookie.strip() else "未配置（匿名限额较低）",
@@ -167,9 +174,26 @@ class DoubanClient:
     # rexxar 在限流时返回 400，需要重试；其余 4xx 属于真实错误，直接放弃
     RETRY_STATUS = {400, 403, 418, 429, 500, 502, 503, 504}
 
-    def _get(self, path: str, params: dict[str, Any] | None = None, referer: str | None = None) -> dict[str, Any]:
+    # 三类接口的限额**不是一回事**（2026-11 实测同一出口 IP）：
+    #   榜单 items   → 正常，count=250 一次拿 250 部
+    #   短评 interests → 正常
+    #   详情 movie/{id} → 400 + code 1309，连续多天都是这个状态
+    # 详情被单独掐死时，如果还按全局冷却 180 秒去重试 250 部，整轮就废了。
+    # 所以按接口类型给冷却预算：详情 0 次（撞一次就整轮放弃），榜单 100 次。
+    COOLDOWN_BUDGET = {"collection": 100, "interest": 30, "detail": 0}
+
+    def _get(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        referer: str | None = None,
+        kind: str = "detail",
+    ) -> dict[str, Any]:
+        if kind in self._blocked:
+            raise DoubanError(f"{path} 跳过：本轮 {kind} 接口已被限流")
         url = f"{BASE}/{path.lstrip('/')}"
         headers = {"Referer": referer} if referer else {}
+        budget = self.COOLDOWN_BUDGET.get(kind, self.max_cooldowns)
         last = ""
         attempt = 0
         cooldowns = 0
@@ -199,7 +223,11 @@ class DoubanClient:
             last = f"HTTP {response.status_code}"
             if response.status_code == 400 and self._is_rate_limited(response):
                 cooldowns += 1
-                if cooldowns > self.max_cooldowns:
+                if cooldowns > budget:
+                    if kind != "collection":
+                        # 榜单是命脉，其余接口被掐就降级跳过，别拖死整轮
+                        self._blocked.add(kind)
+                        raise DoubanError(f"{kind} 接口被 IP 限流（1309），本轮跳过")
                     raise DoubanRateLimited(
                         "豆瓣 IP 限流（code 1309 subject_ip_rate_limit），"
                         f"已连续冷却 {cooldowns - 1} 次仍未恢复。换 UA/Cookie 均无效，"
@@ -208,7 +236,7 @@ class DoubanClient:
                 wait = self.cooldown_seconds
                 logger.warning(
                     "%s 触发 IP 限流，冷却 %.0fs 后继续（%s/%s），当前速率 %.2f req/s",
-                    path, wait, cooldowns, self.max_cooldowns, self._limiter.effective_qps,
+                    path, wait, cooldowns, budget, self._limiter.effective_qps,
                 )
                 self._limiter.cooldown(wait)
                 continue  # 冷却后重试同一请求，不消耗重试次数
@@ -230,17 +258,86 @@ class DoubanClient:
             return False
         return str(payload.get("code")) == "1309" or payload.get("msg") == "subject_ip_rate_limit"
 
+    @property
+    def blocked_kinds(self) -> frozenset[str]:
+        """本轮已被 IP 限流、不再尝试的接口类型。"""
+        return frozenset(self._blocked)
+
     def ping(self) -> dict[str, Any]:
-        """连通性自检，顺带验证接口可用。"""
-        return self._get("movie/1292052", referer="https://m.douban.com/movie/subject/1292052/")
+        """连通性自检。
+
+        特意走榜单接口而不是详情接口：详情 ``movie/{id}`` 的限额比榜单严得多，
+        用它做探活会在详情被单独限流时把整轮采集误判成"豆瓣不可用"。
+        """
+        return self.collection_items("movie_top250", start=0, count=1)
 
     # ---------------- 榜单发现 ----------------
+    # 单页上限远不止 20：实测 count=250 一次就能拿回 250 条完整卡片
+    # （title / cover_url / rating / card_subtitle / description 全都在）。
+    # 这是本项目最省配额的一条路——匿名 IP 一个窗口只够 40 来次请求，
+    # 一次请求换 250 部片，比一部一次详情快两个数量级。
+    MAX_PAGE = 250
+
     def collection_items(self, name: str, start: int = 0, count: int = 50) -> dict[str, Any]:
         return self._get(
             f"subject_collection/{name}/items",
-            params={"start": start, "count": min(count, 50)},
+            params={"start": start, "count": max(1, min(count, self.MAX_PAGE))},
             referer=f"https://m.douban.com/movie/subject_collection/{name}/",
+            kind="collection",
         )
+
+    def iter_collection_cards(
+        self,
+        collections: tuple[str, ...] | list[str],
+        limit: int = 0,
+        exclude: set[str] | None = None,
+        max_pages: int = 12,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """按榜单批量取卡片，返回 [(榜单名, 卡片原始 JSON)]，按 id 去重保序。
+
+        与 ``iter_collection_ids`` 的区别是保留卡片本身，调用方不必再逐部请求详情
+        就能建出一条完整影片记录，配额消耗从「1 部 1 次」降到「250 部 1 次」。
+        """
+        exclude = exclude or set()
+        cards: list[tuple[str, dict[str, Any]]] = []
+        seen: set[str] = set()
+        for name in collections:
+            label = COLLECTION_LABELS.get(name, name)
+            start = 0
+            pages = 0
+            before = len(cards)
+            while True:
+                try:
+                    payload = self.collection_items(name, start=start, count=self.MAX_PAGE)
+                except DoubanRateLimited:
+                    raise
+                except DoubanError as exc:
+                    logger.warning("榜单 %s 拉取失败，跳过：%s", label, exc)
+                    break
+                items = payload.get("subject_collection_items") or []
+                if not items:
+                    break
+                for item in items:
+                    subject_id = str(item.get("id") or "").strip()
+                    if not subject_id or subject_id in seen or subject_id in exclude:
+                        continue
+                    if item.get("type") and item.get("type") != "movie":
+                        continue
+                    seen.add(subject_id)
+                    cards.append((name, item))
+                    if limit and len(cards) >= limit:
+                        logger.info("榜单 %s 新增 %s 部（累计 %s，够用即停）", label, len(cards) - before, len(cards))
+                        return cards
+                total = safe_int(payload.get("total"), 0) or 0
+                start += len(items)
+                # 不同榜单的单页容量不一样：Top250 一次给 250 条，
+                # 高分榜 / 经典榜一次只给 20 条（count 参数被忽略）。
+                # 所以不能按「本页没满就到底了」判断，只能看 total，并设页数上限兜底。
+                pages += 1
+                if not total or start >= total or pages >= max_pages:
+                    break
+            logger.info("榜单 %s 新增 %s 部（累计 %s）", label, len(cards) - before, len(cards))
+        return cards
 
     def iter_collection_ids(
         self,
@@ -296,6 +393,7 @@ class DoubanClient:
         return self._get(
             f"movie/{subject_id}",
             referer=f"https://m.douban.com/movie/subject/{subject_id}/",
+            kind="detail",
         )
 
     def interests(self, subject_id: str, start: int = 0, count: int = 50, order_by: str = "hot") -> dict[str, Any]:
@@ -303,6 +401,7 @@ class DoubanClient:
             f"movie/{subject_id}/interests",
             params={"start": start, "count": min(count, 50), "order_by": order_by},
             referer=f"https://m.douban.com/movie/subject/{subject_id}/",
+            kind="interest",
         )
 
     def iter_interests(self, subject_id: str, pages: int = 2) -> Iterator[dict[str, Any]]:
@@ -373,6 +472,129 @@ def _duration_min(payload: dict[str, Any]) -> int | None:
     return parse_duration(payload.get("duration") or "")
 
 
+_YEAR_RE = re.compile(r"(\d{4})")
+
+# 短卡片只剩「年份 / 一段文字」时，用这张表判断那段是类型还是地区
+_GENRE_HINTS = frozenset(
+    "剧情 喜剧 动作 爱情 科幻 动画 悬疑 惊悚 恐怖 犯罪 同性 音乐 歌舞 传记 历史 战争 西部 "
+    "奇幻 冒险 灾难 武侠 古装 运动 家庭 儿童 纪录 短片 情色 黑色电影 真人秀 脱口秀".split()
+)
+
+
+def parse_card_subtitle(text: str) -> dict[str, Any]:
+    """拆 ``card_subtitle``。
+
+    真实格式固定为 ``年份 / 地区 / 类型 / 导演 / 主演``，例如：
+
+        1994 / 美国 / 剧情 犯罪 / 弗兰克·德拉邦特 / 蒂姆·罗宾斯 摩根·弗里曼
+
+    但短板和剧集条目会缺段（只有 ``年份 / 类型``，或导演段直接省略），所以按段数
+    宽容解析；拿不准的一律留空，宁缺毋错——这些字段会被下游当结构化维度用。
+    """
+    result: dict[str, Any] = {"year": None, "countries": [], "genres": [], "directors": [], "actors": []}
+    parts = [clean_text(part) for part in clean_text(text).split("/")]
+    parts = [part for part in parts if part]
+    if not parts:
+        return result
+
+    year_match = _YEAR_RE.fullmatch(parts[0])
+    if year_match:
+        result["year"] = int(year_match.group(1))
+        parts = parts[1:]
+
+    if not parts:
+        return result
+    tokens = [part for part in parts[0].split() if part]
+    if len(parts) == 1 and tokens and all(token in _GENRE_HINTS for token in tokens):
+        result["genres"] = tokens
+        return result
+    result["countries"] = tokens
+    if len(parts) >= 2:
+        result["genres"] = [part for part in parts[1].split() if part]
+    if len(parts) >= 3:
+        # 第 3 段是导演（单人）还是主演（多人，空格分隔）靠空格判断
+        tail = parts[2]
+        if len(parts) >= 4:
+            result["directors"] = [tail]
+            result["actors"] = [part for part in " ".join(parts[3:]).split() if part]
+        elif " " in tail:
+            result["actors"] = [part for part in tail.split() if part]
+        else:
+            result["directors"] = [tail]
+    return result
+
+
+def card_to_ods_rows(item: dict[str, Any], crawl_time: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """把榜单卡片映射成 (movie_row, credit_rows)。
+
+    卡片没有片长、语言、别名，简介也只是「一句话评语」（如「希望让人自由。」），
+    但片名 / 年份 / 地区 / 类型 / 导演 / 主演 / 评分 / 评分数 / 海报全都有。
+    先这样入库保证片库规模，之后再挑高热度影片补详情——ETL 按 crawl_time 取最新，
+    后补的行会自动覆盖这一行。
+    """
+    subject_id = str(item.get("id") or "").strip()
+    title = clean_text(item.get("title"))
+    if not subject_id or not title:
+        raise DoubanError("卡片缺少 id 或 title")
+
+    meta = parse_card_subtitle(str(item.get("card_subtitle") or ""))
+    rating = item.get("rating") or {}
+    pic = item.get("pic") or {}
+    cover = clean_text(item.get("cover_url") or "") or clean_text(pic.get("large") or "") or clean_text(
+        pic.get("normal") or ""
+    )
+
+    movie = {
+        "subject_id": subject_id,
+        "title": title,
+        "original_title": title,
+        "release_year": meta["year"],
+        "release_date": "",
+        "countries": join_multi(meta["countries"]),
+        "genres": join_multi(meta["genres"]),
+        "languages": "",
+        "duration_min": None,
+        "directors": join_multi(meta["directors"]),
+        "screenwriters": "",
+        "actors": join_multi(meta["actors"][:20]),
+        "aka": "",
+        "imdb_id": "",
+        "douban_score": safe_float(rating.get("value")),
+        "score_count": safe_int(rating.get("count"), 0) or 0,
+        "star_dist": "",
+        "intro": truncate(item.get("description") or "", 2000),
+        "cover_url": cover,
+        "detail_url": clean_text(item.get("url") or f"https://movie.douban.com/subject/{subject_id}/"),
+        "crawl_time": crawl_time,
+    }
+    return movie, _credit_rows(subject_id, meta["directors"], meta["actors"], crawl_time)
+
+
+def _credit_rows(
+    subject_id: str, directors: list[str], actors: list[str], crawl_time: str
+) -> list[dict[str, Any]]:
+    credits: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for credit_type, names, cap in (("director", directors, 10), ("actor", actors, 20)):
+        for order, name in enumerate(names[:cap]):
+            person_id = _person_id(name)
+            if (person_id, credit_type) in seen:
+                continue
+            seen.add((person_id, credit_type))
+            credits.append(
+                {
+                    "subject_id": subject_id,
+                    "person_id": person_id,
+                    "person_name": name,
+                    "credit_type": credit_type,
+                    "role_name": "",
+                    "order_no": order,
+                    "crawl_time": crawl_time,
+                }
+            )
+    return credits
+
+
 def to_ods_rows(payload: dict[str, Any], crawl_time: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """把 rexxar 影片详情映射成 (movie_row, credit_rows)。"""
     subject_id = str(payload.get("id") or "").strip()
@@ -425,41 +647,7 @@ def to_ods_rows(payload: dict[str, Any], crawl_time: str) -> tuple[dict[str, Any
         "crawl_time": crawl_time,
     }
 
-    credits: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    for order, name in enumerate(directors):
-        person_id = _person_id(name)
-        if (person_id, "director") in seen:
-            continue
-        seen.add((person_id, "director"))
-        credits.append(
-            {
-                "subject_id": subject_id,
-                "person_id": person_id,
-                "person_name": name,
-                "credit_type": "director",
-                "role_name": "",
-                "order_no": order,
-                "crawl_time": crawl_time,
-            }
-        )
-    for order, name in enumerate(actors[:20]):
-        person_id = _person_id(name)
-        if (person_id, "actor") in seen:
-            continue
-        seen.add((person_id, "actor"))
-        credits.append(
-            {
-                "subject_id": subject_id,
-                "person_id": person_id,
-                "person_name": name,
-                "credit_type": "actor",
-                "role_name": "",
-                "order_no": order,
-                "crawl_time": crawl_time,
-            }
-        )
-    return movie, credits
+    return movie, _credit_rows(subject_id, directors, actors, crawl_time)
 
 
 def interests_to_ratings(items: list[dict[str, Any]], subject_id: str, crawl_time: str) -> list[dict[str, Any]]:

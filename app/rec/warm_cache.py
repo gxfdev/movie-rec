@@ -30,6 +30,7 @@ def _movie(row: dict) -> dict:
         "year": row.get("year"),
         "genres": to_list(row.get("genres")),
         "rating": float(row["score"]) if row.get("score") is not None else None,
+        "rating_count": int(row["rating_count"]) if row.get("rating_count") is not None else None,
         "cover_url": row.get("cover_url") or "",
     }
 
@@ -44,6 +45,7 @@ def _payload(movie: dict, rank: int, score: float, reason: str, similarity: floa
         "reason": reason,
         "genres": movie.get("genres", []),
         "rating": movie.get("rating"),
+        "rating_count": movie.get("rating_count"),
         "cover_url": movie.get("cover_url", ""),
     }
     if similarity is not None:
@@ -73,7 +75,7 @@ def main() -> None:
 
             movies = {}
             for row in mysql.query(
-                "SELECT subject_id,title,year,genres,score,cover_url FROM movie_snapshot"
+                "SELECT subject_id,title,year,genres,score,rating_count,cover_url FROM movie_snapshot"
             ):
                 movies[str(row["subject_id"])] = _movie(row)
 
@@ -148,9 +150,10 @@ def main() -> None:
                     pipe.execute()
                     pipe = client.pipeline(transaction=False)
 
+            # 「热门」按评价人数排：这才是"大家都在看"，也能压掉评分人数很少的新片
             hot_rows = mysql.query(
-                "SELECT subject_id,title,year,genres,score,cover_url FROM movie_snapshot "
-                "ORDER BY score DESC, rating_count DESC LIMIT 200"
+                "SELECT subject_id,title,year,genres,score,rating_count,cover_url FROM movie_snapshot "
+                "WHERE score IS NOT NULL ORDER BY rating_count DESC, score DESC LIMIT 200"
             )
             hot_items = []
             for rank, row in enumerate(hot_rows, start=1):

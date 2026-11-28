@@ -61,6 +61,7 @@ def movie_to_item(
         "reason": reason,
         "genres": movie.get("genres", []),
         "rating": movie.get("rating"),
+        "rating_count": movie.get("rating_count"),
         "cover_url": movie.get("cover_url", ""),
     }
     if similarity is not None:
@@ -194,7 +195,7 @@ def get_hot(limit: int = 20) -> list[dict[str, Any]]:
     try:
         rows = mysql.query(
             f"SELECT {MOVIE_FIELDS} FROM movie_snapshot "
-            "WHERE score IS NOT NULL ORDER BY score DESC, rating_count DESC LIMIT %s",
+            "WHERE score IS NOT NULL ORDER BY rating_count DESC, score DESC LIMIT %s",
             (limit,),
         )
     except Exception:
@@ -361,8 +362,17 @@ def get_similar(subject_id: str, limit: int = 10) -> list[dict[str, Any]]:
     return content_similar(subject_id, limit)
 
 
+# 高分榜用贝叶斯加权分，而不是裸的 score。
+# 裸排序会把「9.6 分 / 99 人评价」的新片顶到最前面，压过「9.5 分 / 250 万人评价」的
+# 经典片——评分人数越少，分数越不可信。这里按 IMDb 的做法把先验平均分拉进来：
+#     加权分 = v/(v+m) * score + m/(v+m) * 先验均分
+# m=800 表示「要有 800 人打分，才让自己的分数占一半权重」。
+_WEIGHTED_SCORE = (
+    "(CASE WHEN rating_count IS NULL OR rating_count <= 0 THEN 0 "
+    "ELSE (rating_count/(rating_count+800.0))*score + (800.0/(rating_count+800.0))*7.0 END)"
+)
 ORDER_BY = {
-    "score": "score DESC, rating_count DESC",
+    "score": f"{_WEIGHTED_SCORE} DESC, score DESC",
     "hot": "rating_count DESC, score DESC",
     "new": "year DESC, rating_count DESC",
     "rating": "rating_count DESC",

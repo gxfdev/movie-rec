@@ -51,12 +51,21 @@ class Dataset:
 
 
 def _normalize_movie(row: dict[str, Any], stats: dict[str, dict[str, float]] | None = None) -> dict[str, Any]:
+    """把一行图数据归一成影片字典。
+
+    注意 ``rating`` / ``rating_count`` 一律用**豆瓣官方分与豆瓣评价人数**，
+    不用我们抓到的短评统计。几万条抽样短评算出来的均分（比如 7.9）和
+    「99 人评价」放到页面上就不是那个味儿了——豆瓣上它明明是 8.3 分、
+    三百多万人评价。内部统计单独放在 local_* 字段里，给算法做热度权重用。
+    """
     subject_id = str(row.get("subject_id") or "")
     stat = (stats or {}).get(subject_id, {})
-    rating = safe_float(stat.get("avg_rating"))
+    local_count = safe_int(stat.get("rating_cnt"), 0) or 0
+    local_avg = safe_float(stat.get("avg_rating"))
+    rating = safe_float(row.get("douban_score", row.get("score")))
     if rating is None:
-        rating = safe_float(row.get("douban_score", row.get("score")))
-    rating_count = safe_int(stat.get("rating_cnt"), safe_int(row.get("score_count", row.get("rating_count")), 0))
+        rating = local_avg
+    rating_count = safe_int(row.get("score_count", row.get("rating_count")), 0) or local_count
     return {
         "subject_id": subject_id,
         "title": str(row.get("title") or "未知影片"),
@@ -70,6 +79,9 @@ def _normalize_movie(row: dict[str, Any], stats: dict[str, dict[str, float]] | N
         "duration_min": safe_int(row.get("duration_min")),
         "rating": rating,
         "rating_count": int(rating_count or 0),
+        "local_rating_count": int(local_count),
+        "local_avg_rating": local_avg,
+        "bayes_score": stat.get("bayes_score"),
         "cover_url": str(row.get("cover_url") or ""),
         "detail_url": str(row.get("detail_url") or ""),
         "intro": str(row.get("intro") or "")[:2000],
@@ -173,8 +185,9 @@ def load_from_mysql() -> Dataset:
     for subject_id, movie in movies.items():
         stat = stats.get(subject_id)
         if stat:
-            movie["rating"] = stat["avg_rating"]
-            movie["rating_count"] = int(stat["rating_cnt"])
+            movie["local_avg_rating"] = stat["avg_rating"]
+            movie["local_rating_count"] = int(stat["rating_cnt"])
+            movie["bayes_score"] = stat.get("bayes_score")
     return Dataset(movies=movies, ratings=ratings, stats=stats, source="mysql")
 
 
@@ -199,8 +212,9 @@ def load_dataset(prefer_hive: bool = True) -> Dataset:
         for subject_id, movie in dataset.movies.items():
             stat = dataset.stats.get(subject_id)
             if stat:
-                movie["rating"] = stat.get("avg_rating") or movie.get("rating")
-                movie["rating_count"] = int(stat.get("rating_cnt") or 0)
+                movie["local_avg_rating"] = stat.get("avg_rating")
+                movie["local_rating_count"] = int(stat.get("rating_cnt") or 0)
+                movie["bayes_score"] = stat.get("bayes_score")
     users = sorted({user for user, _, _ in dataset.ratings})
     if not users:
         users = sorted(set(load_extra_users()))
@@ -245,17 +259,21 @@ def build_content_tokens(dataset: Dataset) -> list[str]:
 
 
 def hot_scores(dataset: Dataset) -> np.ndarray:
+    """热度分 = 豆瓣评价人数（对数压缩）× 口碑系数。
+
+    之前用的是「我们抓到的短评条数」做权重，几千条抽样会让热度榜变成
+    「谁被抓的短评多」。评价人数才是真实的受欢迎程度，取对数是为了让
+    三百万和三十万的差距不至于把榜单一刀切平，口碑系数则压掉低分烂片。
+    """
     item_ids = dataset.item_ids
-    m = float(cfg("rec.bayes_m", 500))
-    c = float(cfg("rec.bayes_c", 6.9))
     scores = np.zeros(len(item_ids), dtype=np.float32)
     for idx, subject_id in enumerate(item_ids):
         movie = dataset.movies[subject_id]
-        stat = dataset.stats.get(subject_id, {})
-        count = float(stat.get("rating_cnt") or movie.get("rating_count") or 0)
-        avg10 = float(stat.get("avg_rating") or movie.get("rating") or 0.0)
-        if count <= 0:
+        count = float(movie.get("rating_count") or movie.get("local_rating_count") or 0)
+        avg10 = float(movie.get("rating") or movie.get("local_avg_rating") or 0.0)
+        if count <= 0 or avg10 <= 0:
             scores[idx] = 0.0
             continue
-        scores[idx] = (count / (count + m)) * avg10 + (m / (count + m)) * c
+        quality = min(1.0, max(0.55, avg10 / 10.0))
+        scores[idx] = float(np.log1p(count)) * quality
     return scores

@@ -22,7 +22,7 @@ import argparse
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from common.config import cfg, env, env_int, raw_dir, today_str
 from common.logging import get_logger, set_task
@@ -50,6 +50,14 @@ class TsvAppender:
         for row in rows:
             self._fh.write(SEPARATOR.join(_sanitize(row.get(field)) for field in self.fields) + "\n")
             self.count += 1
+
+    def flush(self) -> None:
+        """把缓冲区刷到磁盘。
+
+        采集过程中要把文件传到 HDFS，不刷盘的话传上去的是缺尾巴的半截文件。
+        """
+        if not self._fh.closed:
+            self._fh.flush()
 
     def close(self) -> None:
         if not self._fh.closed:
@@ -87,24 +95,36 @@ def _collect_douban(
     crawl_time: str,
     collections: tuple[str, ...],
     appenders: dict[str, "TsvAppender"],
-    flush_every: int = 30,
+    flush_every: int = 200,
+    on_flush: Callable[[], None] | None = None,
+    detail_limit: int = 200,
 ) -> tuple[int, int, int]:
+    """两段式采集。
+
+    第一段只拉榜单卡片：一次请求 250 部，8 个榜单十来次请求就把一两千部片
+    的片名/年份/地区/类型/导演/主演/评分/海报全部拿到手，立刻落盘。
+
+    第二段挑评分数最高的 ``detail_limit`` 部补详情页（长简介、片长、语言、别名）
+    并抓短评做协同过滤。第二段会跑很久且随时可能被限流，但它只影响"简介更全"
+    和"推荐用的评分更多"，不会让第一段的片库白采——ETL 按 crawl_time 取最新，
+    补到的行覆盖卡片行，没补到的仍是完整可用的卡片数据。
+    """
     # 增量轮换：跳过已经采过的影片，让每日运行累积片库而不是重复抓同样的前 N 部
     skip_seen = (env("DOUBAN_SKIP_SEEN", "1") or "1").strip().lower() not in {"0", "false", "no"}
     exclude = douban.load_seen() if skip_seen else set()
 
-    subject_ids = client.iter_collection_ids(collections, limit=limit, exclude=exclude)
-    if not subject_ids and exclude:
+    cards = client.iter_collection_cards(collections, limit=limit, exclude=exclude)
+    if not cards and exclude:
         logger.info("榜单内影片均已采集过，重置增量状态，开始刷新轮次")
         douban.reset_seen()
-        subject_ids = client.iter_collection_ids(collections, limit=limit)
-    logger.info("豆瓣本轮待采集 %s 部（历史已采 %s 部）", len(subject_ids), len(exclude))
+        exclude = set()
+        cards = client.iter_collection_cards(collections, limit=limit)
+    logger.info("豆瓣本轮榜单命中 %s 部（历史已采 %s 部）", len(cards), len(exclude))
 
     movie_count = credit_count = rating_count = 0
     pending_movies: list[dict[str, Any]] = []
     pending_credits: list[dict[str, Any]] = []
     pending_ratings: list[dict[str, Any]] = []
-    done_ids: list[str] = []
 
     def flush() -> None:
         nonlocal movie_count, credit_count, rating_count
@@ -115,48 +135,100 @@ def _collect_douban(
             appenders["movie"].write(pending_movies)
             appenders["movie_credit"].write(pending_credits)
             appenders["user_rating"].write(pending_ratings)
+            for appender in appenders.values():
+                appender.flush()
         pending_movies.clear()
         pending_credits.clear()
         pending_ratings.clear()
+        if on_flush:
+            # 边采边传 HDFS：采集要跑一两个小时，中途就能开始跑 ETL
+            try:
+                on_flush()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("增量上传失败（不影响采集）：%s", exc)
 
+    # ---------------- 第一段：榜单卡片 ----------------
+    ranked: list[tuple[int, str]] = []
     try:
-        for index, subject_id in enumerate(subject_ids, start=1):
+        for collection_name, item in cards:
+            subject_id = str(item.get("id") or "").strip()
             try:
-                payload = client.subject(subject_id)
-            except douban.DoubanRateLimited:
-                raise  # 限流必须上抛，否则会空转上千次
+                movie_row, credit_rows = douban.card_to_ods_rows(item, crawl_time)
             except douban.DoubanError as exc:
-                logger.warning("豆瓣影片 %s 详情跳过：%s", subject_id, exc)
-                continue
-            try:
-                movie_row, credit_rows = douban.to_ods_rows(payload, crawl_time)
-            except douban.DoubanError as exc:
-                logger.warning("豆瓣影片 %s 解析跳过：%s", subject_id, exc)
+                logger.warning("豆瓣卡片 %s 解析跳过：%s", subject_id, exc)
                 continue
             pending_movies.append(movie_row)
             pending_credits.extend(credit_rows)
-            done_ids.append(subject_id)
-
-            if interest_pages > 0:
-                items = _interest_items(client, subject_id, interest_pages)
-                if items:
-                    pending_ratings.extend(douban.interests_to_ratings(items, subject_id, crawl_time))
-
-            if index % flush_every == 0:
+            ranked.append((movie_row["score_count"] or 0, subject_id))
+            if len(pending_movies) >= flush_every:
                 flush()
-                if skip_seen:
-                    douban.mark_seen(done_ids)
-                    done_ids.clear()
-            if index % 25 == 0:
-                logger.info("豆瓣进度 %s/%s（影片 %s、影人 %s、评分 %s）",
-                            index, len(subject_ids), movie_count + len(pending_movies),
-                            credit_count + len(pending_credits), rating_count + len(pending_ratings))
-    finally:
         flush()
-        if skip_seen and done_ids:
-            douban.mark_seen(done_ids)
+        if skip_seen:
+            douban.mark_seen([subject_id for _score, subject_id in ranked])
+        logger.info("豆瓣榜单卡片入库 %s 部（影人 %s 条）", movie_count, credit_count)
+    except douban.DoubanRateLimited:
+        flush()
+        raise
 
+    # ---------------- 第二段：热门影片补详情 + 短评 ----------------
+    if detail_limit <= 0:
+        logger.info("detail_limit=0，跳过详情补全，仅保留榜单卡片数据")
+        return movie_count, credit_count, rating_count
+
+    ranked.sort(reverse=True)
+    targets = [subject_id for _score, subject_id in ranked[:detail_limit]]
+    logger.info("开始补全 %s 部热门影片（详情 + 每部 %s 页短评）", len(targets), interest_pages)
+    enriched = rated = 0
+    detail_enabled = True
+    for index, subject_id in enumerate(targets, start=1):
+        # 详情接口限额比榜单严得多，被掐住就整轮放弃补详情，但短评照抓——
+        # 短评才是推荐算法的原料，优先级高于长简介。
+        if detail_enabled:
+            try:
+                payload = client.subject(subject_id)
+            except douban.DoubanRateLimited:
+                flush()
+                raise
+            except douban.DoubanError as exc:
+                if "detail" in client.blocked_kinds:
+                    detail_enabled = False
+                    logger.warning("详情接口被限流，本轮改为只抓短评：%s", exc)
+                else:
+                    logger.warning("豆瓣影片 %s 详情跳过：%s", subject_id, exc)
+            else:
+                try:
+                    # 详情字段更全，crawl_time 用当前时间，ETL 会用它覆盖卡片行
+                    movie_row, credit_rows = douban.to_ods_rows(payload, douban.now_text())
+                except douban.DoubanError as exc:
+                    logger.warning("豆瓣影片 %s 解析跳过：%s", subject_id, exc)
+                else:
+                    pending_movies.append(movie_row)
+                    pending_credits.extend(credit_rows)
+                    enriched += 1
+
+        if detail_limit > 0 and interest_pages >= 0:
+            try:
+                items = _interest_items(client, subject_id, interest_pages)
+            except douban.DoubanRateLimited:
+                flush()
+                raise
+            except douban.DoubanError as exc:
+                logger.warning("短评 %s 跳过：%s", subject_id, exc)
+                items = []
+            if items:
+                pending_ratings.extend(douban.interests_to_ratings(items, subject_id, douban.now_text()))
+                rated += 1
+
+        if index % 20 == 0:
+            flush()
+            logger.info(
+                "补全进度 %s/%s（详情 %s 部，短评覆盖 %s 部，累计评分 %s 条）",
+                index, len(targets), enriched, rated, rating_count + len(pending_ratings),
+            )
+
+    flush()
     logger.info("豆瓣采集完成：影片 %s 部、影人 %s 条、评分 %s 条", movie_count, credit_count, rating_count)
+    return movie_count, credit_count, rating_count
     return movie_count, credit_count, rating_count
 
 
@@ -232,6 +304,7 @@ def run(
     min_user_ratings: int | None = None,
     limit: int = 0,
     interest_pages: int = -1,
+    detail_limit: int = -1,
 ) -> dict[str, int]:
     crawl_time = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     movies: list[dict[str, Any]] = []
@@ -253,6 +326,13 @@ def run(
 
     appenders: dict[str, TsvAppender] = {}
     counts: dict[str, int] = {}
+
+    def upload_all() -> None:
+        client_hdfs = WebHDFS()
+        for name, (path, _rows, _fields) in files.items():
+            remote_dir = f"/warehouse/ods/{name}/dt={dt}"
+            client_hdfs.ensure_dir(remote_dir)
+            client_hdfs.upload(path, f"{remote_dir}/{path.name}")
 
     if use_douban:
         client = douban.DoubanClient()
@@ -286,6 +366,12 @@ def run(
                     crawl_time=crawl_time,
                     collections=douban.collections_from_config(),
                     appenders=appenders,
+                    on_flush=upload_all if upload else None,
+                    detail_limit=(
+                        detail_limit
+                        if detail_limit >= 0
+                        else env_int("DOUBAN_DETAIL_LIMIT", int(cfg("datasource.douban.detail_limit", 200)))
+                    ),
                 )
                 counts = {"movie": movie_n, "movie_credit": credit_n, "user_rating": rating_n}
             except douban.DoubanRateLimited as exc:
@@ -387,6 +473,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dt", default=today_str())
     parser.add_argument("--limit", type=int, default=0, help="豆瓣最多采集多少部，0 表示用配置默认值")
     parser.add_argument("--interest-pages", type=int, default=-1, help="每部影片抓多少页短评（50 条/页）")
+    parser.add_argument(
+        "--detail-limit",
+        type=int,
+        default=-1,
+        help="补详情（长简介/片长/短评）的影片数，按评分人数取前 N；0 表示只入榜单卡片",
+    )
     parser.add_argument("--pages", type=int, default=3, help="每个 TMDB 榜单抓取页数（每页 20 部）")
     parser.add_argument("--window", choices=("day", "week"), default="day")
     parser.add_argument("--ids", default="", help="指定影片 ID，逗号分隔（注意：豆瓣与 TMDB 的 ID 体系不同）")
@@ -413,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
             min_user_ratings=args.min_user_ratings or None,
             limit=args.limit,
             interest_pages=args.interest_pages,
+            detail_limit=args.detail_limit,
         )
         task.set_rows(counts.get("movie", 0))
     logger.info("同步完成 counts=%s", counts)
