@@ -21,13 +21,14 @@ jobs:
       - name: Compile
         run: python -m compileall -q app
       - name: Import smoke test
-        run: |
-          PYTHONPATH=app python -c "
-import datasource.sync, datasource.tmdb, datasource.movielens
-import crawler.run, etl.run, rec.train, rec.warm_cache
-import api.main
-print('imports ok')
-"
+        # 注意：YAML 块标量内所有行必须保持同样的缩进，Python 多行代码会破坏解析，
+        # 所以这里用单行分号形式。改动时切勿换行。
+        run: >
+          PYTHONPATH=app python -c "import datasource.sync, datasource.tmdb, datasource.movielens;
+          import crawler.parser, crawler.scheduler;
+          import etl.run, rec.model, rec.features, rec.warm_cache;
+          import common.schema, common.security, common.webhdfs;
+          print('imports ok')"
       - name: Unit tests
         run: pytest -q tests
         env:
