@@ -320,8 +320,8 @@
     }
 
     var extra = await Promise.all([
-      api('/movies/search?sort=score&size=12').catch(function () { return { items: [] }; }),
-      api('/movies/search?sort=new&size=14').catch(function () { return { items: [] }; })
+      api('/movies/search?sort=score&has_cover=1&size=14').catch(function () { return { items: [] }; }),
+      api('/movies/search?sort=new&has_cover=1&size=14').catch(function () { return { items: [] }; })
     ]);
     highRated = extra[0].items || [];
     fresh = extra[1].items || [];

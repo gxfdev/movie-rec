@@ -388,6 +388,7 @@ def search_movies(
     page: int = 1,
     size: int = 20,
     sort: str = "score",
+    has_cover: bool = False,
 ) -> dict[str, Any]:
     page = max(1, int(page or 1))
     size = max(1, min(int(size or 20), 100))
@@ -409,6 +410,9 @@ def search_movies(
     if min_score is not None:
         where.append("score >= %s")
         params.append(float(min_score))
+    if has_cover:
+        # 首页的横向片单必须是能出图的，否则整排空白海报比少几部更难看
+        where.append("cover_url IS NOT NULL AND cover_url <> ''")
     clause = " AND ".join(where)
 
     total_row = mysql.query_one(f"SELECT COUNT(*) AS cnt FROM movie_snapshot WHERE {clause}", params)

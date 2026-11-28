@@ -226,6 +226,7 @@ def search_movies(
     sort: str = Query("score", description="score / hot / new / rating"),
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
+    has_cover: int = Query(0, ge=0, le=1, description="1 表示只返回有海报的影片"),
 ) -> dict[str, Any]:
     if year_from and year_to and year_from > year_to:
         raise APIError(40001, "year_from 不能大于 year_to", 400)
@@ -241,6 +242,7 @@ def search_movies(
             page=page,
             size=size,
             sort=sort,
+            has_cover=bool(has_cover),
         )
     )
 

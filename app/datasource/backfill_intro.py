@@ -143,7 +143,13 @@ def main(argv: list[str] | None = None) -> int:
     set_task("datasource")
     rows = _load_rows(args.dt)
     todo = [row for row in rows.values() if _needs_work(row)]
-    todo.sort(key=lambda row: -int(row.get("score_count") or 0))
+    # 缺海报的排前面：首页「最新上映」那排全是没图的新片，视觉上最扎眼
+    todo.sort(
+        key=lambda row: (
+            0 if not (row.get("cover_url") or "").startswith("http") else 1,
+            -int(row.get("score_count") or 0),
+        )
+    )
     if args.limit:
         todo = todo[: args.limit]
     logger.info("共 %s 部影片，其中 %s 部缺简介或海报", len(rows), len(todo))
