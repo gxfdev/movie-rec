@@ -1,5 +1,3 @@
--- 用法:
---   beeline ... --hivevar dt=2026-11-28 -f /sql/03_ads_load.hql
 SET hive.exec.dynamic.partition=true;
 SET hive.exec.dynamic.partition.mode=nonstrict;
 

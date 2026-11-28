@@ -9,17 +9,21 @@ log() { echo "[bootstrap] $*"; }
 mkdir -p data/{raw,failed,state,movielens,exports} logs/{api,crawler,etl,rec,nginx}
 
 wait_healthy() {
-  local service="$1" timeout="${2:-240}" elapsed=0 status
+  # 按 compose service 名查找容器，避免 container_name 与 service 名不一致时误判
+  local svc="$1" timeout="${2:-240}" elapsed=0 status cid
   while [ "$elapsed" -lt "$timeout" ]; do
-    status=$(docker inspect --format '{{.State.Health.Status}}' "mr-${service}" 2>/dev/null || echo missing)
-    if [ "$status" = "healthy" ]; then return 0; fi
-    if [ "$status" = "unhealthy" ]; then
-      log "service ${service} unhealthy"; return 1
+    cid=$(docker compose ps -q "$svc" 2>/dev/null | head -1)
+    if [ -n "$cid" ]; then
+      status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null || echo missing)
+      if [ "$status" = "healthy" ]; then return 0; fi
+      if [ "$status" = "unhealthy" ]; then
+        log "service ${svc} unhealthy"; return 1
+      fi
     fi
     sleep 5
     elapsed=$((elapsed + 5))
   done
-  log "timeout waiting ${service}"; return 1
+  log "timeout waiting ${svc}"; return 1
 }
 
 log "1/5 启动 HDFS"
@@ -28,7 +32,7 @@ wait_healthy namenode 300
 wait_healthy datanode 300
 
 for i in $(seq 1 40); do
-  if docker exec mr-namenode hdfs dfsadmin -report 2>/dev/null | grep -q "Live datanodes (1)"; then
+  if docker exec mr-namenode hdfs dfsadmin -report 2>/dev/null | grep -qE "Live datanodes \([1-9]"; then
     log "HDFS 就绪"; break
   fi
   sleep 5

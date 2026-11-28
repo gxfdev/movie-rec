@@ -87,6 +87,9 @@ def execute_script(
     with closing(get_connection(database)) as conn:
         with conn.cursor() as cur:
             for idx, statement in enumerate(statements, start=1):
+                # Hive 2.3 的 ParseDriver 不接受以 `--` 行注释开头的语句
+                # （executeStatement 场景），这里把整行注释剔除掉。
+                statement = _strip_leading_comments(statement)
                 if not statement.strip():
                     continue
                 if log_each:
@@ -101,6 +104,19 @@ def execute_script(
                     pass
                 count += 1
     return count
+
+
+def _strip_leading_comments(statement: str) -> str:
+    """去掉语句前部的整行 `--` 注释与空行，保留语句主体。"""
+    lines = statement.splitlines()
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if not stripped or stripped.startswith("--"):
+            i += 1
+            continue
+        break
+    return "\n".join(lines[i:])
 
 
 def substitute_vars(sql_text: str, variables: dict[str, str]) -> str:

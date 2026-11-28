@@ -102,7 +102,7 @@ services:
       retries: 15
 
   hive-metastore:
-    image: bde2020/hive:2.3.0-postgresql-metastore
+    image: bde2020/hive:2.3.2-postgresql-metastore
     container_name: mr-hive-metastore
     hostname: hive-metastore
     restart: unless-stopped
@@ -111,9 +111,13 @@ services:
         condition: service_healthy
       namenode:
         condition: service_healthy
+    # metastore schema 由 scripts/bootstrap.sh 调用 schematool 初始化（幂等）
     command: /opt/hive/bin/hive --service metastore
     environment:
       TZ: ${TZ}
+      # 关键：镜像默认 fs.defaultFS 指向 hive-metastore:8020，必须覆盖为真实 NameNode
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      HADOOP_OPTIONAL_TOOLS: hadoop-hdfs-client
       HIVE_SITE_CONF_javax_jdo_option_ConnectionURL: jdbc:postgresql://hive-metastore-postgresql/metastore
       HIVE_SITE_CONF_javax_jdo_option_ConnectionDriverName: org.postgresql.Driver
       HIVE_SITE_CONF_javax_jdo_option_ConnectionUserName: ${PG_USER}
@@ -135,7 +139,7 @@ services:
       start_period: 60s
 
   hive-server:
-    image: bde2020/hive:2.3.0-postgresql-metastore
+    image: bde2020/hive:2.3.2-postgresql-metastore
     container_name: mr-hive-server
     hostname: hive-server
     restart: unless-stopped
@@ -145,6 +149,9 @@ services:
     command: /opt/hive/bin/hive --service hiveserver2
     environment:
       TZ: ${TZ}
+      # 关键：镜像默认 fs.defaultFS 指向 hive-metastore:8020，必须覆盖为真实 NameNode
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      HADOOP_OPTIONAL_TOOLS: hadoop-hdfs-client
       HIVE_SITE_CONF_hive_metastore_uris: thrift://hive-metastore:9083
       HIVE_SITE_CONF_hive_server2_thrift_bind_host: 0.0.0.0
       HIVE_SITE_CONF_hive_server2_host: 0.0.0.0
@@ -187,6 +194,9 @@ services:
       - --default-time-zone=+08:00
       - --max-connections=300
       - --innodb-buffer-pool-size=512M
+      # MySQL 8 默认 caching_sha2_password，PyMySQL 需要 cryptography 才能完成握手；
+      # 统一用 native_password，避免应用侧额外依赖
+      - --default-authentication-plugin=mysql_native_password
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: ${MYSQL_DATABASE}

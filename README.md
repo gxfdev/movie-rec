@@ -129,8 +129,8 @@ Hive 不在请求链路上：它只在 `/api/v1/health` 被探活，以及被 `e
 | namenode | mr-namenode | bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8 | 9870、9000 | 常驻 | HDFS 元数据、WebHDFS 入口 |
 | datanode | mr-datanode | bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8 | 9864 | 常驻 | HDFS 数据块 |
 | hive-metastore-postgresql | mr-hive-pg | bde2020/hive-metastore-postgresql:2.3.0 | 5432 | 常驻 | Hive 元数据库 |
-| hive-metastore | mr-hive-metastore | bde2020/hive:2.3.0-postgresql-metastore | 9083 | 常驻 | Metastore thrift 服务 |
-| hive-server | mr-hive-server | bde2020/hive:2.3.0-postgresql-metastore | 10000、10002 | 常驻 | HiveServer2，SQL 入口 |
+| hive-metastore | mr-hive-metastore | bde2020/hive:2.3.2-postgresql-metastore | 9083 | 常驻 | Metastore thrift 服务 |
+| hive-server | mr-hive-server | bde2020/hive:2.3.2-postgresql-metastore | 10000、10002 | 常驻 | HiveServer2，SQL 入口 |
 | mysql | mr-mysql | mysql:8.0 | 3306 | 常驻 | 业务库：账号、行为、快照、任务 |
 | redis | mr-redis | redis:7.2-alpine | 6379 | 常驻 | 推荐缓存、已看集合 |
 | api | mr-api | 本项目 app 镜像 | 8000 | 常驻 | FastAPI，2 worker |

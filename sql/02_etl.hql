@@ -1,10 +1,6 @@
--- 用法:
---   beeline ... --hivevar dt=2026-11-28 -f /sql/02_etl.hql
--- 说明: 为避免 Hive 2.3 对 nullif 的兼容性差异，空串统一用 CASE WHEN 处理。
 SET hive.exec.dynamic.partition=true;
 SET hive.exec.dynamic.partition.mode=nonstrict;
 
--- ---------- 1. 影片维度：全历史取最新 crawl_time 去重 ----------
 INSERT OVERWRITE TABLE dwd.dim_movie
 SELECT
   subject_id,
@@ -52,7 +48,6 @@ FROM (
 ) x
 WHERE rn = 1;
 
--- ---------- 2. 人员维度 ----------
 INSERT OVERWRITE TABLE dwd.dim_person
 SELECT
   person_id,
@@ -63,7 +58,6 @@ FROM ods.ods_movie_credit
 WHERE person_id IS NOT NULL AND trim(person_id) <> ''
 GROUP BY person_id;
 
--- ---------- 3. 影片-人员关系 ----------
 INSERT OVERWRITE TABLE dwd.fact_movie_credit
 SELECT
   subject_id, person_id, person_name, credit_type,
@@ -82,7 +76,6 @@ FROM (
 ) x
 WHERE rn = 1;
 
--- ---------- 4. 评分事实：按 (user_hash, subject_id) 取最新，过滤非法星级 ----------
 INSERT OVERWRITE TABLE dwd.fact_user_rating
 SELECT
   user_hash, subject_id, rating, useful_count, comment_time, comment_digest,
@@ -100,7 +93,6 @@ FROM (
 ) x
 WHERE rn = 1;
 
--- ---------- 5. 影片统计（贝叶斯加权，m=500，C=6.9） ----------
 INSERT OVERWRITE TABLE dws.movie_stats
 SELECT
   m.subject_id,
@@ -124,7 +116,6 @@ LEFT JOIN (
   GROUP BY subject_id
 ) r ON m.subject_id = r.subject_id;
 
--- ---------- 6. 用户画像：评分数、均分、偏好类型 Top3 ----------
 INSERT OVERWRITE TABLE dws.user_profile
 SELECT
   u.user_hash,
@@ -160,7 +151,6 @@ LEFT JOIN (
   GROUP BY user_hash
 ) g ON u.user_hash = g.user_hash;
 
--- ---------- 7. 数据质量报告 ----------
 INSERT OVERWRITE TABLE dwd.dq_report
 SELECT '${dt}' AS dt, 'dim_movie_pk_unique' AS rule_name,
        count(1) AS total_cnt,
