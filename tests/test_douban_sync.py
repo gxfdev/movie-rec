@@ -40,7 +40,9 @@ class _FakeClient:
         self.interest_calls: list[str] = []
 
     def iter_collection_cards(self, collections, limit=0, exclude=None, max_pages=12):
-        return self.cards
+        # (榜单名, 名次, 影片ID)：不去重；同一部片挂在多个榜时每个榜各记一条
+        memberships = [(name, rank, card["id"]) for name, rank, card in self.cards]
+        return self.cards, memberships
 
     def subject(self, subject_id: str) -> dict:
         self.detail_calls.append(subject_id)
@@ -107,3 +109,30 @@ def test_detail_stage_starts_over_once_everything_is_fetched(sandbox):
 
     assert client.interest_calls == ["1", "2"], "全部补过后清空状态，从评价人数最高的重新轮换"
     assert douban.load_seen() == {"1", "2"}
+
+
+class _ChartStub:
+    """只实现 iter_collection_cards 依赖的最小接口。"""
+
+    MAX_PAGE = douban.DoubanClient.MAX_PAGE
+
+    @staticmethod
+    def collection_items(name: str, start: int = 0, count: int = 50):
+        items = [
+            {"id": "101", "type": "movie", "title": "甲"},
+            {"id": "102", "type": "movie", "title": "乙"},
+            {"id": "103", "type": "movie", "title": "丙"},
+        ]
+        return {"subject_collection_items": items[start:], "total": 3}
+
+
+def test_chart_membership_survives_cross_chart_duplicates(sandbox):
+    cards, memberships = douban.DoubanClient.iter_collection_cards(
+        _ChartStub(), ("movie_real_time_hotest", "movie_hot_gaia")
+    )
+
+    assert len(cards) == 3, "影片记录只建一次"
+    ids_realtime = {sid for key, _rank, sid in memberships if key == "movie_real_time_hotest"}
+    ids_hot = {sid for key, _rank, sid in memberships if key == "movie_hot_gaia"}
+    assert ids_realtime == ids_hot == {"101", "102", "103"}, "每个榜的完整名次都必须记录"
+    assert len(memberships) == 6

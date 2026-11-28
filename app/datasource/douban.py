@@ -292,17 +292,20 @@ class DoubanClient:
         limit: int = 0,
         exclude: set[str] | None = None,
         max_pages: int = 12,
-    ) -> list[tuple[str, int, dict[str, Any]]]:
-        """按榜单批量取卡片，返回 [(榜单名, 榜内名次, 卡片原始 JSON)]，按 id 去重保序。
+    ) -> tuple[list[tuple[str, int, dict[str, Any]]], list[tuple[str, int, str]]]:
+        """按榜单批量取卡片，返回 (卡片列表, 榜单归属列表)。
+
+        卡片 ``[(榜单名, 榜内名次, 卡片原始 JSON)]`` 按影片去重保序——一部片只建
+        一条影片记录；而榜单归属 ``[(榜单名, 名次, 影片ID)]`` **不去重**：同一部片
+        常常同时挂在实时热门和热门电影两个榜上，名次必须各记各的，否则某一个榜
+        会整榜缺席（首页主推的实时热门就吃过这个亏）。
 
         与 ``iter_collection_ids`` 的区别是保留卡片本身，调用方不必再逐部请求详情
         就能建出一条完整影片记录，配额消耗从「1 部 1 次」降到「250 部 1 次」。
-
-        名次取豆瓣榜单里的真实排位（``start + 序号``），不因去重而断号，
-        首页直接按它渲染「热播排名」。
         """
         exclude = exclude or set()
         cards: list[tuple[str, int, dict[str, Any]]] = []
+        memberships: list[tuple[str, int, str]] = []
         seen: set[str] = set()
         for name in collections:
             label = COLLECTION_LABELS.get(name, name)
@@ -322,15 +325,19 @@ class DoubanClient:
                     break
                 for offset, item in enumerate(items):
                     subject_id = str(item.get("id") or "").strip()
-                    if not subject_id or subject_id in seen or subject_id in exclude:
+                    if not subject_id:
                         continue
                     if item.get("type") and item.get("type") != "movie":
+                        continue
+                    # 归属先记：重复出现的片（已在其他榜单采过）也要记下它在这个榜的名次
+                    memberships.append((name, start + offset + 1, subject_id))
+                    if subject_id in seen or subject_id in exclude:
                         continue
                     seen.add(subject_id)
                     cards.append((name, start + offset + 1, item))
                     if limit and len(cards) >= limit:
                         logger.info("榜单 %s 新增 %s 部（累计 %s，够用即停）", label, len(cards) - before, len(cards))
-                        return cards
+                        return cards, memberships
                 total = safe_int(payload.get("total"), 0) or 0
                 start += len(items)
                 # 不同榜单的单页容量不一样：Top250 一次给 250 条，
@@ -340,7 +347,7 @@ class DoubanClient:
                 if not total or start >= total or pages >= max_pages:
                     break
             logger.info("榜单 %s 新增 %s 部（累计 %s）", label, len(cards) - before, len(cards))
-        return cards
+        return cards, memberships
 
     def iter_collection_ids(
         self,

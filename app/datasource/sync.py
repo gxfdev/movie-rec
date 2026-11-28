@@ -111,8 +111,8 @@ def _collect_douban(
     """
     # 榜单卡片永远全量重采：一次请求 250 部，8 个榜三十来次请求就是豆瓣当下的完整快照。
     # 名次要每天跟着豆瓣走、评价人数和海报也要刷新，这里不能按「采过」跳过。
-    cards = client.iter_collection_cards(collections, limit=limit)
-    logger.info("豆瓣本轮榜单命中 %s 部", len(cards))
+    cards, memberships = client.iter_collection_cards(collections, limit=limit)
+    logger.info("豆瓣本轮榜单命中 %s 部（榜单归属 %s 条）", len(cards), len(memberships))
 
     movie_count = credit_count = rating_count = 0
     pending_movies: list[dict[str, Any]] = []
@@ -158,18 +158,22 @@ def _collect_douban(
                 continue
             pending_movies.append(movie_row)
             pending_credits.extend(credit_rows)
+            ranked.append((movie_row["score_count"] or 0, subject_id))
+            if len(pending_movies) >= flush_every:
+                flush()
+
+        # 名次按「榜单 × 影片」记，一部片挂几个榜就记几条；同名次行以
+        # (chart_key, subject_id) 在 ADS 装载时去重
+        for chart_key, rank_no, subject_id in memberships:
             pending_charts.append(
                 {
-                    "chart_key": collection_name,
-                    "chart_name": douban.COLLECTION_LABELS.get(collection_name, collection_name),
+                    "chart_key": chart_key,
+                    "chart_name": douban.COLLECTION_LABELS.get(chart_key, chart_key),
                     "rank_no": rank_no,
                     "subject_id": subject_id,
                     "crawl_time": crawl_time,
                 }
             )
-            ranked.append((movie_row["score_count"] or 0, subject_id))
-            if len(pending_movies) >= flush_every:
-                flush()
         flush()
         logger.info("豆瓣榜单卡片入库 %s 部（影人 %s 条，榜单名次 %s 条）", movie_count, credit_count, chart_count)
     except douban.DoubanRateLimited:
